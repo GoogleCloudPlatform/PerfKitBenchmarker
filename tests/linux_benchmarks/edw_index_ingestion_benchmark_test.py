@@ -21,10 +21,10 @@ from absl.testing import flagsaver
 from absl.testing import parameterized
 import freezegun
 from perfkitbenchmarker import benchmark_spec
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker.linux_benchmarks import edw_index_ingestion_benchmark
 from perfkitbenchmarker.providers.gcp import bigquery
 from perfkitbenchmarker.providers.snowflake import snowflake
+from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
 

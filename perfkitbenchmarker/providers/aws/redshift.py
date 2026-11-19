@@ -25,13 +25,13 @@ from typing import Any, Dict, List
 from absl import flags
 from perfkitbenchmarker import benchmark_spec
 from perfkitbenchmarker import data
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.aws import aws_cluster_parameter_group
 from perfkitbenchmarker.providers.aws import aws_cluster_subnet_group
 from perfkitbenchmarker.providers.aws import util
+from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
 

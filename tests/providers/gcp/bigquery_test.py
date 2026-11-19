@@ -18,10 +18,10 @@ import unittest
 from unittest import mock
 from absl.testing import flagsaver
 from absl.testing import parameterized
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker.providers.gcp import bigquery
 from perfkitbenchmarker.providers.gcp import flags as gcp_flags
+from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
 PACKAGE_NAME = 'PACKAGE_NAME'

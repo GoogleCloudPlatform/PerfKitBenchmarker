@@ -14,10 +14,10 @@ import logging
 import time
 
 from absl import flags
-from perfkitbenchmarker import edw_compute_resource
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.resources.edw import edw_compute_resource
 
 
 FLAGS = flags.FLAGS

@@ -23,10 +23,10 @@ from typing import Any, Dict, List
 
 from absl import flags
 from perfkitbenchmarker import data
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers import azure
+from perfkitbenchmarker.resources.edw import edw_service
 
 
 FLAGS = flags.FLAGS

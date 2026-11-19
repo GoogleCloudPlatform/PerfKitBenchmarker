@@ -36,8 +36,6 @@ from perfkitbenchmarker import data_discovery_service
 from perfkitbenchmarker import disk
 from perfkitbenchmarker import dpb_constants
 from perfkitbenchmarker import dpb_service
-from perfkitbenchmarker import edw_compute_resource
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import flag_util
 from perfkitbenchmarker import flags as pkb_flags
@@ -73,6 +71,8 @@ from perfkitbenchmarker.resources import spanner_omni_cluster
 from perfkitbenchmarker.resources.container_service import container_cluster
 from perfkitbenchmarker.resources.container_service import container_registry
 from perfkitbenchmarker.resources.container_service import kubernetes_cluster
+from perfkitbenchmarker.resources.edw import edw_compute_resource
+from perfkitbenchmarker.resources.edw import edw_service
 from perfkitbenchmarker.resources.pinecone import pinecone as pinecone_resource
 from perfkitbenchmarker.resources.vertex_vector_search import vvs as vvs_resource  # pylint: disable=line-too-long
 import six

@@ -11,13 +11,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for edw_benchmark_results_aggregator.py."""
 
 import unittest
 
 from absl import flags
-from perfkitbenchmarker import edw_benchmark_results_aggregator as agg
 from perfkitbenchmarker import sample
+from perfkitbenchmarker.resources.edw import edw_benchmark_results_aggregator as agg
 from tests import pkb_common_test_case
 
 METADATA_EMPTY = {}
