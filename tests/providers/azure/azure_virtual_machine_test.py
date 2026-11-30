@@ -207,6 +207,11 @@ class AzureVirtualMachineTest(pkb_common_test_case.PkbCommonTestCase):
           machine_type='Standard_D2pds_v7',
           expected_arm_arch='neoverse-v3',
       ),
+      dict(
+          testcase_name='Gen5Lps',
+          machine_type='Standard_L16ps_v5',
+          expected_arm_arch='neoverse-v3',
+      ),
   )
   def testArmArchitecture(self, machine_type, expected_arm_arch):
     spec = azure_virtual_machine.AzureVmSpec(
@@ -251,6 +256,12 @@ class AzureVirtualMachineTest(pkb_common_test_case.PkbCommonTestCase):
       dict(
           testcase_name='ArmGen7DpdsDefault',
           machine_type='Standard_D2pds_v7',
+          processor_mode=None,
+          expected_processor_mode='opportunistic',
+      ),
+      dict(
+          testcase_name='ArmGen5LpsDefault',
+          machine_type='Standard_L16ps_v5',
           processor_mode=None,
           expected_processor_mode='opportunistic',
       ),
@@ -303,6 +314,40 @@ class AzureVirtualMachineTest(pkb_common_test_case.PkbCommonTestCase):
       else:
         self.assertNotIn('--processor-mode', create_cmd)
         self.assertNotIn('processor_mode', metadata)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='Gen5Lps',
+          machine_type='Standard_L16ps_v5',
+          expected_supports_nvme=True,
+      ),
+      dict(
+          testcase_name='Gen5Las',
+          machine_type='Standard_L16as_v5',
+          expected_supports_nvme=True,
+      ),
+      dict(
+          testcase_name='Gen5Dps',
+          machine_type='Standard_D4ps_v5',
+          expected_supports_nvme=False,
+      ),
+      dict(
+          testcase_name='Gen6Dps',
+          machine_type='Standard_D4ps_v6',
+          expected_supports_nvme=False,
+      ),
+      dict(
+          testcase_name='Gen7Dps',
+          machine_type='Standard_D4ps_v7',
+          expected_supports_nvme=True,
+      ),
+  )
+  def testSupportsNVMe(self, machine_type, expected_supports_nvme):
+    spec = azure_virtual_machine.AzureVmSpec(
+        _COMPONENT, machine_type=machine_type, zone='testing'
+    )
+    vm = TestAzureVirtualMachine(spec)
+    self.assertEqual(vm.SupportsNVMe(), expected_supports_nvme)
 
 
 class AzurePublicIPAddressTest(pkb_common_test_case.PkbCommonTestCase):

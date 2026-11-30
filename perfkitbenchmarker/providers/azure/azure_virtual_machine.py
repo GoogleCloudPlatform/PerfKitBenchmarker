@@ -96,6 +96,26 @@ NUM_LOCAL_VOLUMES: dict[str, int] = {
     'Standard_L64as_v4': 8,
     'Standard_L80as_v4': 10,
     'Standard_L96as_v4': 12,
+    'Standard_L2as_v5': 1,
+    'Standard_L4as_v5': 1,
+    'Standard_L8as_v5': 1,
+    'Standard_L16as_v5': 1,
+    'Standard_L32as_v5': 2,
+    'Standard_L48as_v5': 3,
+    'Standard_L64as_v5': 4,
+    'Standard_L80as_v5': 5,
+    'Standard_L96as_v5': 6,
+    'Standard_L128as_v5': 8,
+    'Standard_L1ps_v5': 1,
+    'Standard_L2ps_v5': 1,
+    'Standard_L4ps_v5': 2,
+    'Standard_L8ps_v5': 4,
+    'Standard_L16ps_v5': 1,
+    'Standard_L32ps_v5': 2,
+    'Standard_L48ps_v5': 3,
+    'Standard_L64ps_v5': 4,
+    'Standard_L96ps_v5': 6,
+    'Standard_L128ps_v5': 6,
     'Standard_L2aos_v4': 3,
     'Standard_L4aos_v4': 3,
     'Standard_L8aos_v4': 6,
@@ -725,16 +745,26 @@ class AzureDedicatedHost(resource.BaseResource):
       return False
 
 
+def _GetGeneration(machine_type: str) -> int:
+  """Returns the hardware generation number normalized to D/E-series."""
+  generation = util.GetMachineSeriesNumber(machine_type)
+  if machine_type.startswith('Standard_L'):
+    # Azure L-series version numbers lag D/E-series generations by 2
+    # (e.g., Lsv4 == gen 6, Lasv5/Lpsv5/Laosv5 == gen 7).
+    return generation + 2
+  return generation
+
+
 def _MachineTypeIsArm(machine_type) -> bool:
   """Check if the machine type uses ARM."""
-  return bool(re.match('Standard_[DE][0-9]+p', machine_type))
+  return bool(re.match('Standard_[DEL][0-9]+p', machine_type))
 
 
 # TODO(pclay): Move out of this class.
 def _GetArmArch(machine_type) -> str | None:
   """Get the ARM architecture for the machine type."""
   if _MachineTypeIsArm(machine_type):
-    generation = util.GetMachineSeriesNumber(machine_type)
+    generation = _GetGeneration(machine_type)
     if generation == 5:
       return 'neoverse-n1'
     elif generation == 6:
@@ -1401,7 +1431,7 @@ class AzureVirtualMachine(
 
   def SupportsNVMe(self):
     """Returns whether this vm supports NVMe."""
-    generation = util.GetMachineSeriesNumber(self.machine_type)
+    generation = _GetGeneration(self.machine_type)
     family = util.GetMachineFamily(self.machine_type)
     if _MachineTypeIsArm(self.machine_type) and generation < 7:
       return False
@@ -1411,9 +1441,7 @@ class AzureVirtualMachine(
 
   def SupportsProcessorMode(self) -> bool:
     """Returns whether this VM supports processor mode."""
-    return (
-        self.is_aarch64 and util.GetMachineSeriesNumber(self.machine_type) >= 7
-    )
+    return self.is_aarch64 and _GetGeneration(self.machine_type) >= 7
 
 
 class Debian12BasedAzureVirtualMachine(
