@@ -50,23 +50,22 @@ ADMIN_ENDPOINT = flags.DEFINE_string(
 flags.DEFINE_string(
     'google_bigtable_instance_name',
     None,
-    'Bigtable instance name. If not specified, a new instance '
-    'will be created and deleted on the fly. If specified, '
-    'the instance is considered user managed by default unless '
-    '--nogoogle_bigtable_user_managed is set.',
+    'Bigtable instance name. If not specified, a default name '
+    '(pkb-bigtable-<run_uri>) will be used. Set '
+    '--google_bigtable_user_managed to use a pre-existing instance instead '
+    'of creating and deleting one.',
 )
 _USER_MANAGED = flags.DEFINE_boolean(
     'google_bigtable_user_managed',
-    None,
+    False,
     'Whether the Bigtable instance is user-managed (not created or deleted by '
-    'PKB). Defaults to True if --google_bigtable_instance_name is specified, '
-    'False otherwise.',
+    'PKB).',
 )
 APP_PROFILE_ID = flags.DEFINE_string(
     'google_bigtable_app_profile_id',
     'default',
     'Cloud Bigtable app profile to use. Should only be set if'
-    ' --google_bigtable_instance_name is specified. Only the "default" app'
+    ' --google_bigtable_user_managed is True. Only the "default" app'
     ' profile will exist for instances created by PKB.',
 )
 flags.DEFINE_integer(
@@ -129,16 +128,16 @@ flags.DEFINE_boolean(
 
 
 @flags.multi_flags_validator(
-    ['google_bigtable_instance_name', 'google_bigtable_app_profile_id'],
+    ['google_bigtable_user_managed', 'google_bigtable_app_profile_id'],
     message=(
-        '--google_bigtable_instance_name must be set if'
+        '--google_bigtable_user_managed must be True if'
         ' --google_bigtable_app_profile_id is not set to "default".'
     ),
 )
 def ValidateAppProfileIdFlag(flags_dict):
   """Validates --google_bigtable_app_profile_id."""
   return (
-      flags_dict['google_bigtable_instance_name'] is not None
+      flags_dict['google_bigtable_user_managed']
       or flags_dict['google_bigtable_app_profile_id'] == 'default'
   )
 
@@ -203,7 +202,10 @@ class BigtableSpec(non_relational_db.BaseNonRelationalDbSpec):
         'autoscaling_min_nodes': (option_decoders.IntDecoder, none_ok),
         'autoscaling_max_nodes': (option_decoders.IntDecoder, none_ok),
         'autoscaling_cpu_target': (option_decoders.IntDecoder, none_ok),
-        'user_managed': (option_decoders.BooleanDecoder, none_ok),
+        'user_managed': (
+            option_decoders.BooleanDecoder,
+            {'default': False},
+        ),
     })
     return result
 
@@ -297,14 +299,9 @@ class GcpBigtableInstance(non_relational_db.BaseNonRelationalDb):
       autoscaling_min_nodes: int | None,
       autoscaling_max_nodes: int | None,
       autoscaling_cpu_target: int | None,
-      user_managed: bool | None = None,
       **kwargs,
   ):
     super().__init__(**kwargs)
-    if user_managed is not None:
-      self.user_managed = user_managed
-    elif name is not None:
-      self.user_managed = True
     self.name: str = name or f'pkb-bigtable-{FLAGS.run_uri}'
     self.zone: str = zone or FLAGS.google_bigtable_zone
     self.project: str = project or FLAGS.project or util.GetDefaultProject()

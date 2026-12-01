@@ -48,4 +48,5 @@ runner:
     # Target instance/table settings
     #################################
     google_bigtable_instance_name: pkb-benchmarks  # The instance has to be created in advance
+    google_bigtable_user_managed: true
     google_bigtable_static_table_name: test_data   # The table will be created at run time if it doesn't exist

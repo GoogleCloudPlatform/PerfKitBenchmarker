@@ -102,6 +102,7 @@ cloud_bigtable_ycsb:
     autoscaling_min_nodes: 5
     autoscaling_max_nodes: 15
     autoscaling_cpu_target: 99
+    user_managed: True
 """
 
 
@@ -179,6 +180,7 @@ class GcpBigtableTestCase(pkb_common_test_case.PkbCommonTestCase):
   def testGetResourceMetadataUserManaged(self):
     # Arrange
     FLAGS['google_bigtable_instance_name'].parse('test_name')
+    FLAGS['google_bigtable_user_managed'].parse(True)
     instance = GetTestBigtableInstance(spec=_TEST_BENCHMARK_SPEC_MINIMAL)
     mock_get_cluster_output = [
         {
@@ -603,23 +605,32 @@ class GcpBigtableTestCase(pkb_common_test_case.PkbCommonTestCase):
           expected_user_managed=False,
       ),
       dict(
-          testcase_name='NamedDefaultUserManaged',
+          testcase_name='NamedEphemeral',
           parsed_flags={'google_bigtable_instance_name': NAME},
-          expected_user_managed=True,
+          expected_user_managed=False,
       ),
       dict(
-          testcase_name='NamedExplicitEphemeral',
+          testcase_name='NamedUserManaged',
           parsed_flags={
               'google_bigtable_instance_name': NAME,
-              'google_bigtable_user_managed': 'false',
+              'google_bigtable_user_managed': 'true',
+              'google_bigtable_app_profile_id': 'custom_profile',
           },
-          expected_user_managed=False,
+          expected_user_managed=True,
       ),
   )
   def testUserManagedResolution(self, parsed_flags, expected_user_managed):
     with flagsaver.as_parsed(**parsed_flags):
       instance = GetTestBigtableInstance(spec=_TEST_BENCHMARK_SPEC_MINIMAL)
     self.assertEqual(instance.user_managed, expected_user_managed)
+
+  def testAppProfileIdRequiresUserManaged(self):
+    with self.assertRaises(flags.IllegalFlagValueError):
+      with flagsaver.flagsaver(
+          google_bigtable_instance_name=NAME,
+          google_bigtable_app_profile_id='custom_profile',
+      ):
+        pass
 
   def testGetClustersDescriptionRaisesOnCommandFailure(self):
     self.MockIssueCommand(
