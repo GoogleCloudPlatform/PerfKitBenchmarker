@@ -813,6 +813,8 @@ class GceNetworkResource(resource.BaseResource):
     cmd.flags['subnet-mode'] = self.mode
     if self.mtu:
       cmd.flags['mtu'] = self.mtu
+    if gcp_flags.GCE_ENABLE_PRIVATE_IPV6_ACCESS.value:
+      cmd.flags['enable-ula-internal-ipv6'] = True
     cmd.Issue()
 
   def _Delete(self):
@@ -882,6 +884,13 @@ class GceSubnetResource(resource.BaseResource):
     cmd.flags['network'] = self.network_name
     cmd.flags['region'] = self.region
     cmd.flags['range'] = self.addr_range
+    if gcp_flags.GCE_ENABLE_PRIVATE_IPV6_ACCESS.value:
+      cmd.flags['stack-type'] = 'IPV4_IPV6'
+      cmd.flags['ipv6-access-type'] = 'INTERNAL'
+      cmd.flags['enable-private-ip-google-access'] = True
+      cmd.flags['private-ipv6-google-access-type'] = (
+          'enable-bidirectional-access'
+      )
     cmd.Issue()
 
   def _Exists(self) -> bool:
@@ -948,6 +957,18 @@ class GceNetwork(network.BaseNetwork):
     self.network_resources = []
     self.subnet_resources = []
     mode = gcp_flags.GCE_NETWORK_TYPE.value
+    if gcp_flags.GCE_ENABLE_PRIVATE_IPV6_ACCESS.value:
+      if (
+          self.is_existing_network
+          or gcp_flags.GCE_SUBNET_NAMES.value
+          or mode != 'custom'
+      ):
+        raise errors.Config.InvalidValue(
+            '--gce_enable_private_ipv6_access requires'
+            ' --gce_network_type=custom and creating a new network (cannot be'
+            ' combined with --gce_network_name, --gce_subnet_name, or'
+            ' --gce_network_type=auto/legacy).'
+        )
     self.subnet_resource = None
     if not self.is_existing_network or mode == 'legacy':
       for name in self.subnet_names:

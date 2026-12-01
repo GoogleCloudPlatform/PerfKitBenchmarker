@@ -109,6 +109,15 @@ GCE_SUBNET_NAMES = flags.DEFINE_list(
     'The name of an already created '
     'subnet to use instead of creating a new one.',
 )
+GCE_ENABLE_PRIVATE_IPV6_ACCESS = flags.DEFINE_boolean(
+    'gce_enable_private_ipv6_access',
+    False,
+    'If True, enables ULA internal IPv6 on the network, configures Private '
+    'Google Access and bidirectional Private IPv6 Google Access on created '
+    'GCE subnets, and sets stack-type=IPV4_IPV6 on VM network interfaces. '
+    'Requires --gce_network_type=custom and cannot be combined with existing '
+    'networks/subnets (--gce_network_name or --gce_subnet_name).',
+)
 flags.DEFINE_string(
     'gce_subnet_region',
     None,
@@ -715,6 +724,29 @@ flags.register_multi_flags_validator(
     ],
     _ValidateNetworkFlags,
     'gce_nic_types and gce_nic_queue_counts must be the same length.',
+)
+
+
+def _ValidatePrivateIpv6AccessFlags(flags_dict):
+  if not flags_dict['gce_enable_private_ipv6_access']:
+    return True
+  return (
+      flags_dict['gce_network_type'] == 'custom'
+      and not flags_dict['gce_network_name']
+      and not flags_dict['gce_subnet_name']
+  )
+
+
+flags.register_multi_flags_validator(
+    [
+        'gce_enable_private_ipv6_access',
+        'gce_network_type',
+        'gce_network_name',
+        'gce_subnet_name',
+    ],
+    _ValidatePrivateIpv6AccessFlags,
+    '--gce_enable_private_ipv6_access requires --gce_network_type=custom and '
+    'cannot be combined with --gce_network_name or --gce_subnet_name.',
 )
 
 
