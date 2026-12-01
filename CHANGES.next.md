@@ -777,3 +777,6 @@
     commands.
 -   Add `--cassandra_create_snapshot` to `cassandra_stress` to capture a clean
     post-preload snapshot.
+-   Add `--specjbb_gc_type` (`default`, `parallel`, `g1`, `zgc`) and
+    `--specjbb_always_pretouch` to `specjbb2015`, and terminate leftover
+    `specjbb2015.jar` Java processes before and after `Run()`.
