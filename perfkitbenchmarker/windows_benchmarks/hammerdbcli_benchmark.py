@@ -231,7 +231,7 @@ def Prepare(benchmark_spec):
       # SQL Server exhibits better performance when restarted after prepare step
       if FLAGS.hammerdbcli_restart_before_run:
         db.RestartDatabase()
-      return
+      break
     except retryable_exceptions as e:  # pylint: disable=broad-exception-caught
       if tries >= max_retries - 1:
         raise e
