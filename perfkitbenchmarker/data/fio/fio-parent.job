@@ -18,6 +18,7 @@ do_verify=0
 verify_fatal=0
 group_reporting=1
 randrepeat=0
+norandommap={{extra_params.get('norandommap', 0)}}
 
 {%- for scenario in scenarios %}
 

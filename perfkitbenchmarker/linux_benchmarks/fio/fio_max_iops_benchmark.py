@@ -106,7 +106,9 @@ def Run(spec: benchmark_spec.BenchmarkSpec) -> list[sample.Sample]:
       )
     fio_scenarios.append(scenario)
   benchmark_params = {
-      'numjobs_array': NUMJOBS,
+      # Disable fio's per-job random-map bitmap to avoid OOM/heap corruption on
+      # large striped arrays (e.g. 335 TB on d3en.12xlarge).
+      'norandommap': 1,
   }
   job_file_str = utils.GenerateJobFile(
       vm.scratch_disks,
