@@ -137,8 +137,8 @@
 -   Set --record_log_publisher=False by default.
 -   Changed `dpb_sparksql_benchmark` failure metadata: removed
     `failing_queries_stream_{i}` keys and unified `failing_queries` as
-    `;`-separated `([<iter>][/<stream>]:)<queries>` (e.g., `iter1/0:2,3`),
-    with cluster metadata now aggregating all iterations.
+    `;`-separated `([<iter>][/<stream>]:)<queries>` (e.g., `iter1/0:2,3`), with
+    cluster metadata now aggregating all iterations.
 
 ### New features:
 
@@ -437,8 +437,8 @@
     GCEVirtualMachine and AWSVirtualMachine instances that are provisioned with
     asynchronous 'create' invocations.
 -   Add `--dpb_sparksql_streams` to run TPC-DS/H throughput runs.
--   Add `--gce_create_log_http` to pass `--log-http` to `gcloud compute instance
-    create` and `gcloud compute operations describe`.
+-   Add `--gce_create_log_http` to pass `--log-http` to
+    `gcloud compute instance create` and `gcloud compute operations describe`.
 -   Update AWS/Azure/GCP data disks to use cheap ssds rather than hdds.
 -   Support Azure ZRS disks and hyperdisk balanced.
 -   Add --create_container_cluster_time_resize option to time adding node to
@@ -518,6 +518,8 @@
 -   Add `--gke_enable_dataplane_v2` and `--gke_kubernetes_unstable_apis` GKE
     cluster flags, plus `enable_nested_virtualization` and boot disk
     `provisioned_iops`/`provisioned_throughput` support on GKE node pools.
+-   Add support for Lakebase Search (`lakebase_vector` / `lakebase_text`) on
+    Azure Databricks Lakebase projects.
 -   Add `--google_bigtable_user_managed` flag to support custom-named ephemeral
     Cloud Bigtable instances.
 
@@ -752,8 +754,8 @@
     `MEMPOOL_CACHE_SIZE` constant in `app/l2p.h`).
 -   Replace deprecated `pkg_resources` usages with `importlib.resources`,
     `importlib.metadata`, and `packaging.requirements`.
--   Fix MySQL APT install on GnuPG 2.1+ (e.g. Ubuntu 24.04) writing the repo
-    key as a keybox file that apt ignores; use a legacy `gnupg-ring:` keyring.
+-   Fix MySQL APT install on GnuPG 2.1+ (e.g. Ubuntu 24.04) writing the repo key
+    as a keybox file that apt ignores; use a legacy `gnupg-ring:` keyring.
 -   Update `bigtable_walkthrough/README.md` to note that the PKB docker image is
     no longer downloadable.
 -   Suppress `not found: 404` errors from `gcloud storage buckets delete` in

@@ -140,6 +140,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
       self.assertEqual(db.min_cu, 2.0)
       self.assertEqual(db.max_cu, 2.0)
       self.assertFalse(db.spec.high_availability)
+      self.assertFalse(db.spec.lakebase_enable_search)
     with self.subTest(name='discards_vm_and_disk_specs'):
       self.assertIsNone(db.spec.db_spec)
       self.assertIsNone(db.spec.db_disk_spec)
@@ -150,6 +151,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
       self.assertEqual(metadata['instance_id'], 'pkb-abc12345')
       self.assertEqual(metadata['lakebase_min_cu'], 2.0)
       self.assertEqual(metadata['lakebase_max_cu'], 2.0)
+      self.assertFalse(metadata['lakebase_enable_search'])
       self.assertEqual(metadata['compute_units'], 2.0)
       self.assertEqual(metadata['memory'], 4096)
       self.assertEqual(metadata['machine_type'], '2CU')
@@ -168,6 +170,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
     FLAGS['lakebase_endpoint_id'].parse('custom-ep')
     FLAGS['lakebase_min_cu'].parse(16.0)
     FLAGS['lakebase_max_cu'].parse(32.0)
+    FLAGS['lakebase_enable_search'].parse(True)
     FLAGS['db_high_availability'].parse(True)
     FLAGS['db_zone'].parse(['westus2'])
     FLAGS['db_disk_size'].parse(500)
@@ -185,6 +188,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
       self.assertEqual(db.min_cu, 16.0)
       self.assertEqual(db.max_cu, 32.0)
       self.assertTrue(db.spec.high_availability)
+      self.assertTrue(db.spec.lakebase_enable_search)
     with self.subTest(name='metadata_and_discarded_server_flags'):
       self.assertIsNone(db.spec.db_spec)
       self.assertIsNone(db.spec.db_disk_spec)
@@ -193,6 +197,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
       self.assertEqual(metadata['instance_id'], 'custom-proj')
       self.assertEqual(metadata['lakebase_min_cu'], 16.0)
       self.assertEqual(metadata['lakebase_max_cu'], 32.0)
+      self.assertTrue(metadata['lakebase_enable_search'])
       self.assertEqual(metadata['compute_units'], 32.0)
       self.assertEqual(metadata['machine_type'], '16-32CU')
       self.assertEqual(metadata['memory'], 65536)
@@ -263,6 +268,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
             'lakebase_project_id': 'pkb-abc12345',
             'lakebase_min_cu': 2.0,
             'lakebase_max_cu': 2.0,
+            'lakebase_enable_search': False,
             'compute_units': 2.0,
             'memory': 4096,
             'machine_type': '2CU',
@@ -274,6 +280,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
     FLAGS['lakebase_project_id'].parse('lakebase-custom-project')
     FLAGS['lakebase_min_cu'].parse(4.0)
     FLAGS['lakebase_max_cu'].parse(16.0)
+    FLAGS['lakebase_enable_search'].parse(True)
     FLAGS['db_high_availability'].parse(True)
     FLAGS['db_zone'].parse(['centralus'])
 
@@ -296,6 +303,8 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
       self.assertTrue(metadata['high_availability'])
     with self.subTest(name='zone'):
       self.assertEqual(metadata['zone'], 'centralus')
+    with self.subTest(name='search_extensions'):
+      self.assertTrue(metadata['lakebase_enable_search'])
 
   @parameterized.named_parameters(
       (
@@ -475,6 +484,107 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
               'name': 'projects/pkb-abc12345',
               'spec': {'enable_pg_native_login': True},
           },
+      )
+
+  def testEnableSearchFromYaml(self):
+    yaml_str = inspect.cleandoc(f"""
+        sysbench:
+          relational_db:
+            engine: lakebase-postgres
+            engine_version: '17'
+            lakebase_enable_search: true
+            database_username: {_DUMMY_DB_USERNAME}
+            database_password: {_DUMMY_DB_PASSWORD}
+            db_spec: *default_dual_core
+            db_disk_spec: *default_500_gb
+            vm_groups:
+              clients:
+                vm_spec: *default_dual_core
+                disk_spec: *default_500_gb
+    """)
+
+    db = self._CreateDbFromYaml(yaml_str)
+
+    self.assertTrue(db.spec.lakebase_enable_search)
+    self.assertTrue(db.GetResourceMetadata()['lakebase_enable_search'])
+
+  @parameterized.named_parameters(
+      (
+          'AsyncOperation',
+          [
+              {
+                  'name': 'projects/pkb-abc12345/operations/op-search',
+                  'done': False,
+              },
+              {
+                  'name': 'projects/pkb-abc12345/operations/op-search',
+                  'done': True,
+              },
+          ],
+          4,
+      ),
+      (
+          'ImmediateDone',
+          [
+              {
+                  'name': 'projects/pkb-abc12345/operations/op-search',
+                  'done': True,
+              },
+          ],
+          3,
+      ),
+  )
+  @flagsaver.flagsaver
+  def testCreateProjectEnablesSearchExtensions(
+      self,
+      search_payloads: list[dict[str, Any]],
+      expected_call_count: int,
+  ):
+    FLAGS['lakebase_enable_search'].parse(True)
+    db = self._CreateDbFromYaml()
+    self.enter_context(
+        mock.patch.object(
+            azure_databricks_lakebase.time, 'sleep', autospec=True
+        )
+    )
+    mock_request = self.enter_context(
+        mock.patch.object(requests, 'request', autospec=True)
+    )
+    mock_request.side_effect = [
+        _MakeMockResponse(
+            200,
+            {
+                'name': 'projects/pkb-abc12345/operations/op-create',
+                'done': True,
+                'response': {'spec': {'enable_pg_native_login': False}},
+            },
+        ),
+        _MakeMockResponse(200, {'done': True}),
+        *[_MakeMockResponse(200, payload) for payload in search_payloads],
+    ]
+
+    db._Create()
+
+    self.assertLen(mock_request.call_args_list, expected_call_count)
+    search_kwargs = mock_request.call_args_list[2].kwargs
+    self.assertEqual(search_kwargs['method'], 'POST')
+    self.assertEqual(
+        search_kwargs['url'],
+        (
+            f'{_DUMMY_DBX_HOST}/api/2.0/postgres/projects/'
+            'pkb-abc12345/search-extensions'
+        ),
+    )
+    self.assertEqual(search_kwargs['json'], {})
+    if expected_call_count == 4:
+      poll_kwargs = mock_request.call_args_list[3].kwargs
+      self.assertEqual(poll_kwargs['method'], 'GET')
+      self.assertEqual(
+          poll_kwargs['url'],
+          (
+              f'{_DUMMY_DBX_HOST}/api/2.0/postgres/projects/'
+              'pkb-abc12345/operations/op-search'
+          ),
       )
 
   @parameterized.named_parameters(

@@ -92,6 +92,7 @@ class AzureDatabricksLakebaseSpec(relational_db_spec.RelationalDbSpec):
   lakebase_endpoint_id: str | None
   lakebase_min_cu: float | None
   lakebase_max_cu: float | None
+  lakebase_enable_search: bool
 
   @classmethod
   def _GetOptionDecoderConstructions(cls) -> dict[str, Any]:
@@ -106,6 +107,10 @@ class AzureDatabricksLakebaseSpec(relational_db_spec.RelationalDbSpec):
         'lakebase_endpoint_id': (option_decoders.StringDecoder, _NONE_OK),
         'lakebase_min_cu': (option_decoders.FloatDecoder, _NONE_OK),
         'lakebase_max_cu': (option_decoders.FloatDecoder, _NONE_OK),
+        'lakebase_enable_search': (
+            option_decoders.BooleanDecoder,
+            {'default': False},
+        ),
     })
     return result
 
@@ -120,6 +125,7 @@ class AzureDatabricksLakebaseSpec(relational_db_spec.RelationalDbSpec):
         azure_flags.LAKEBASE_ENDPOINT_ID.name,
         azure_flags.LAKEBASE_MIN_CU.name,
         azure_flags.LAKEBASE_MAX_CU.name,
+        azure_flags.LAKEBASE_ENABLE_SEARCH.name,
     ):
       if flag_values[flag_name].present:
         config_values[flag_name] = flag_values[flag_name].value
@@ -427,12 +433,14 @@ class AzureDatabricksLakebase(relational_db.BaseRelationalDb):
     initial_endpoint_spec = self._BuildInitialEndpointSpec()
     logging.info(
         'Creating Azure Databricks Lakebase project %s '
-        '(pg_version=%d, min_cu=%s, max_cu=%s, high_availability=%s)',
+        '(pg_version=%d, min_cu=%s, max_cu=%s, high_availability=%s, '
+        'enable_search=%s)',
         self.project_id,
         pg_version,
         self.min_cu,
         self.max_cu,
         bool(self.spec.high_availability),
+        bool(self.spec.lakebase_enable_search),
     )
     op = self._Request(
         'POST',
@@ -463,6 +471,14 @@ class AzureDatabricksLakebase(relational_db.BaseRelationalDb):
           },
       )
       self._WaitIfOperation(patch_op)
+
+    if self.spec.lakebase_enable_search:
+      search_op = self._Request(
+          'POST',
+          f'/api/2.0/postgres/projects/{self.project_id}/search-extensions',
+          json_body={},
+      )
+      self._WaitIfOperation(search_op)
 
   def _IsReady(self) -> bool:
     """Returns True if the Lakebase endpoint is active and has a DNS host."""
@@ -679,6 +695,7 @@ class AzureDatabricksLakebase(relational_db.BaseRelationalDb):
         'lakebase_project_id': self.project_id,
         'lakebase_min_cu': self.min_cu,
         'lakebase_max_cu': self.max_cu,
+        'lakebase_enable_search': bool(self.spec.lakebase_enable_search),
         'compute_units': self.max_cu,
         # Memory at max CU in MiB, matching the units of PKB's memory metadata.
         'memory': int(self.max_cu * MEMORY_MIB_PER_CU),

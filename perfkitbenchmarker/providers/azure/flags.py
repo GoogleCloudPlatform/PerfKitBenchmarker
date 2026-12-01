@@ -279,6 +279,11 @@ LAKEBASE_MAX_CU = flags.DEFINE_float(
     'Maximum compute capacity in Lakebase Compute Units (CU). One CU has ~2 '
     'GiB of RAM. Must satisfy max_cu - min_cu <= 16.',
 )
+LAKEBASE_ENABLE_SEARCH = flags.DEFINE_boolean(
+    'lakebase_enable_search',
+    False,
+    'Enable Lakebase Search on an Azure Databricks Lakebase project.',
+)
 AZURE_AKS_ENABLE_KEDA = flags.DEFINE_boolean(
     'azure_aks_enable_keda',
     False,
