@@ -67,6 +67,17 @@ COMPOSITE_MODE = 'COMPOSITE'
 MULTICONTROLLER_MODE = 'multicontroller'
 TXINJECTOR_MODE = 'txinjector'
 NEW_MAX_RATIO = 0.94  # Taken from customer script
+GC_TYPE_DEFAULT = 'default'
+GC_TYPE_PARALLEL = 'parallel'
+GC_TYPE_G1 = 'g1'
+GC_TYPE_ZGC = 'zgc'
+_GC_TYPES = (GC_TYPE_DEFAULT, GC_TYPE_PARALLEL, GC_TYPE_G1, GC_TYPE_ZGC)
+_GC_JVM_FLAGS = {
+    GC_TYPE_DEFAULT: '',
+    GC_TYPE_PARALLEL: '-XX:+UseParallelGC',
+    GC_TYPE_G1: '-XX:+UseG1GC',
+    GC_TYPE_ZGC: '-XX:+UseZGC -XX:+ZGenerational',
+}
 
 flags.DEFINE_float(
     'specjbb_workers_ratio',
@@ -152,6 +163,22 @@ flags.DEFINE_integer(
     'https://www.spec.org/jbb2015/docs/userguide.pdf',
     lower_bound=0,
 )
+_SPECJBB_GC_TYPE = flags.DEFINE_enum(
+    'specjbb_gc_type',
+    GC_TYPE_DEFAULT,
+    list(_GC_TYPES),
+    'Garbage collector for SPECjbb2015 backend and composite JVMs. "default"'
+    ' preserves existing JVM arguments (JDK default GC with -Xmn). "parallel"'
+    ' selects -XX:+UseParallelGC with -Xmn; "g1" selects -XX:+UseG1GC without'
+    ' -Xmn for adaptive young-generation sizing; "zgc" selects Generational ZGC'
+    ' (-XX:+UseZGC -XX:+ZGenerational) without -Xmn.',
+)
+_SPECJBB_ALWAYS_PRETOUCH = flags.DEFINE_bool(
+    'specjbb_always_pretouch',
+    False,
+    'If True, appends -XX:+AlwaysPreTouch to SPECjbb2015 backend and composite'
+    ' JVM arguments so heap pages are faulted during startup.',
+)
 
 
 def GetConfig(user_config):
@@ -219,28 +246,34 @@ def _JVMArgs(vm, mode):
   """Determines JVM args and returns them as a string."""
   if mode in (TXINJECTOR_MODE, MULTICONTROLLER_MODE):
     return _DEFAULT_JVM_CONT_TXI_ARGS
-
-  gc_size = int(vm.NumCpusForBenchmark() / _GetNumGroups(vm))
-  jvm_backend_gc_arg = f'-XX:ParallelGCThreads={gc_size}'
-
-  # Determine max/new heap arguments. max per group = 3/8 * vCPU GB.
-  jvm_backend_mem_arg = '-Xms{max_}m -Xmx{max_}m -Xmn{new_}m '.format(
-      max_=_MaxHeapMB(vm, BACKEND_MODE),
-      new_=int(_MaxHeapMB(vm, BACKEND_MODE) * NEW_MAX_RATIO),
-  )
-  jvm_composite_mem_arg = '-Xms{max_}m -Xmx{max_}m -Xmn{new_}m '.format(
-      max_=_MaxHeapMB(vm, COMPOSITE_MODE),
-      new_=int(_MaxHeapMB(vm, COMPOSITE_MODE) * NEW_MAX_RATIO),
-  )
-
-  if mode == BACKEND_MODE:
-    return ' '.join(
-        [jvm_backend_gc_arg, jvm_backend_mem_arg, _DEFAULT_JVM_ARGS]
-    )
-  elif mode == COMPOSITE_MODE:
-    return ' '.join([jvm_composite_mem_arg, _DEFAULT_JVM_ARGS])
-  else:
+  if mode not in (BACKEND_MODE, COMPOSITE_MODE):
     raise errors.Benchmarks.RunError('Invalid specjbb mode!')
+
+  args = []
+  if mode == BACKEND_MODE:
+    gc_size = max(1, int(vm.NumCpusForBenchmark() / _GetNumGroups(vm)))
+    args.append(f'-XX:ParallelGCThreads={gc_size}')
+
+  gc_type = _SPECJBB_GC_TYPE.value
+  gc_flag = _GC_JVM_FLAGS[gc_type]
+  if gc_flag:
+    args.append(gc_flag)
+
+  # Determine max/new heap arguments. Fixed -Xmn is used for default and
+  # ParallelGC; G1GC and ZGC omit -Xmn so they size generations adaptively.
+  max_heap_mb = _MaxHeapMB(vm, mode)
+  args.append(f'-Xms{max_heap_mb}m')
+  args.append(f'-Xmx{max_heap_mb}m')
+  if gc_type in (GC_TYPE_DEFAULT, GC_TYPE_PARALLEL):
+    args.append(f'-Xmn{int(max_heap_mb * NEW_MAX_RATIO)}m')
+
+  if _SPECJBB_ALWAYS_PRETOUCH.value:
+    args.append('-XX:+AlwaysPreTouch')
+
+  if _DEFAULT_JVM_ARGS:
+    args.append(_DEFAULT_JVM_ARGS)
+
+  return ' '.join(args)
 
 
 def _SpecArgs(vm, mode):
@@ -346,6 +379,15 @@ def _RunBackgroundNumaPinnedCommand(vm, cmd_list, node_id):
   vm.RemoteCommand(cmd)
 
 
+def _KillStraySpecjbbProcesses(vm) -> None:
+  """Terminates any leftover SPECjbb2015 Java processes on the VM."""
+  jar_pattern = f'[{_JAR_FILE[0]}]{_JAR_FILE[1:]}'
+  vm.RemoteCommand(
+      f"pkill -9 -f '{jar_pattern}' && sleep 1 || true",
+      ignore_failure=True,
+  )
+
+
 def Run(benchmark_spec):
   """Runs Specjbb2015 on the target vm.
 
@@ -359,87 +401,91 @@ def Run(benchmark_spec):
     Benchmarks.RunError: If no results are found.
   """
   vm = benchmark_spec.vms[0]
+  _KillStraySpecjbbProcesses(vm)
 
-  if FLAGS.specjbb_run_mode == MULTIJVM_MODE:
-    if FLAGS.specjbb_multijvm_nodes:
-      node_ids = FLAGS.specjbb_multijvm_nodes
-    else:
-      numa_map = numactl.GetNuma(vm)
-      node_ids = list(numa_map.keys())
+  try:
+    if FLAGS.specjbb_run_mode == MULTIJVM_MODE:
+      if FLAGS.specjbb_multijvm_nodes:
+        node_ids = FLAGS.specjbb_multijvm_nodes
+      else:
+        numa_map = numactl.GetNuma(vm)
+        node_ids = list(numa_map.keys())
 
-    # Run backends and txinjectors as background commands
-    # java -jar specjbb2015.jar -m txinjector -G GRP1 -J JVM1 > grp1jvm1.log
-    # java -jar specjbb2015.jar -m backend -G GRP1 -J JVM1 > grp1jvm2.log
-    for group in range(1, _GetNumGroups(vm) + 1):
-      node_id = node_ids[(group - 1) % len(node_ids)]
+      # Run backends and txinjectors as background commands
+      # java -jar specjbb2015.jar -m txinjector -G GRP1 -J JVM1 > grp1jvm1.log
+      # java -jar specjbb2015.jar -m backend -G GRP1 -J JVM1 > grp1jvm2.log
+      for group in range(1, _GetNumGroups(vm) + 1):
+        node_id = node_ids[(group - 1) % len(node_ids)]
 
-      txinjector_cmd = [
+        txinjector_cmd = [
+            'java',
+            _JVMArgs(vm, TXINJECTOR_MODE),
+            '-jar',
+            _JAR_FILE,
+            '-m',
+            TXINJECTOR_MODE,
+            '-G',
+            f'GRP{group}',
+            '-J',
+            'JVM1',
+            '>',
+            f'grp{group}jvm1.log',
+        ]
+        _RunBackgroundNumaPinnedCommand(vm, txinjector_cmd, node_id)
+
+        backend_cmd = [
+            'java',
+            _JVMArgs(vm, BACKEND_MODE),
+            '-jar',
+            _JAR_FILE,
+            '-m',
+            BACKEND_MODE,
+            '-G',
+            f'GRP{group}',
+            '-J',
+            'JVM2',
+            '>',
+            f'grp{group}jvm2.log',
+        ]
+        _RunBackgroundNumaPinnedCommand(vm, backend_cmd, node_id)
+
+      # Run multicontroller as a foreground command
+      controller_cmd = [
           'java',
-          _JVMArgs(vm, TXINJECTOR_MODE),
+          _JVMArgs(vm, MULTICONTROLLER_MODE),
+          _SpecArgs(vm, MULTICONTROLLER_MODE),
           '-jar',
           _JAR_FILE,
           '-m',
-          TXINJECTOR_MODE,
-          '-G',
-          f'GRP{group}',
-          '-J',
-          'JVM1',
-          '>',
-          f'grp{group}jvm1.log',
+          MULTICONTROLLER_MODE,
+          '-p',
+          _PROPS_FILE,
       ]
-      _RunBackgroundNumaPinnedCommand(vm, txinjector_cmd, node_id)
+      run_cmd = ('cd {dir} && {cmd} 2>&1 | tee {log_file}').format(
+          dir=_SPEC_DIR, cmd=' '.join(controller_cmd), log_file=_LOG_FILE
+      )
+      stdout, _ = vm.RobustRemoteCommand(run_cmd)
+      max_heap_size_gb = _MaxHeapMB(vm, BACKEND_MODE) / 1000.0  # for metadata
 
-      backend_cmd = [
+    else:  # COMPOSITE mode
+      run_cmd = [
           'java',
-          _JVMArgs(vm, BACKEND_MODE),
+          _JVMArgs(vm, COMPOSITE_MODE),
+          _SpecArgs(vm, COMPOSITE_MODE),
           '-jar',
           _JAR_FILE,
           '-m',
-          BACKEND_MODE,
-          '-G',
-          f'GRP{group}',
-          '-J',
-          'JVM2',
-          '>',
-          f'grp{group}jvm2.log',
+          COMPOSITE_MODE,
+          '-p',
+          _PROPS_FILE,
       ]
-      _RunBackgroundNumaPinnedCommand(vm, backend_cmd, node_id)
-
-    # Run multicontroller as a foreground command
-    controller_cmd = [
-        'java',
-        _JVMArgs(vm, MULTICONTROLLER_MODE),
-        _SpecArgs(vm, MULTICONTROLLER_MODE),
-        '-jar',
-        _JAR_FILE,
-        '-m',
-        MULTICONTROLLER_MODE,
-        '-p',
-        _PROPS_FILE,
-    ]
-    run_cmd = ('cd {dir} && {cmd} 2>&1 | tee {log_file}').format(
-        dir=_SPEC_DIR, cmd=' '.join(controller_cmd), log_file=_LOG_FILE
-    )
-    stdout, _ = vm.RobustRemoteCommand(run_cmd)
-    max_heap_size_gb = _MaxHeapMB(vm, BACKEND_MODE) / 1000.0  # for metadata
-
-  else:  # COMPOSITE mode
-    run_cmd = [
-        'java',
-        _JVMArgs(vm, COMPOSITE_MODE),
-        _SpecArgs(vm, COMPOSITE_MODE),
-        '-jar',
-        _JAR_FILE,
-        '-m',
-        COMPOSITE_MODE,
-        '-p',
-        _PROPS_FILE,
-    ]
-    cmd = ('cd {dir} && {cmd} 2>&1 | tee {log_file}').format(
-        dir=_SPEC_DIR, cmd=' '.join(run_cmd), log_file=_LOG_FILE
-    )
-    stdout, _ = vm.RemoteCommand(cmd, timeout=_FOUR_HOURS)
-    max_heap_size_gb = _MaxHeapMB(vm, COMPOSITE_MODE) / 1000.0  # for metadata
+      cmd = ('cd {dir} && {cmd} 2>&1 | tee {log_file}').format(
+          dir=_SPEC_DIR, cmd=' '.join(run_cmd), log_file=_LOG_FILE
+      )
+      stdout, _ = vm.RemoteCommand(cmd, timeout=_FOUR_HOURS)
+      max_heap_size_gb = _MaxHeapMB(vm, COMPOSITE_MODE) / 1000.0  # for metadata
+  finally:
+    _KillStraySpecjbbProcesses(vm)
 
   jdk_metadata = FLAGS.openjdk_version
   if FLAGS.build_openjdk_neoverse:
@@ -461,6 +507,8 @@ def Run(benchmark_spec):
       'specjbb_mode': FLAGS.specjbb_run_mode,
       'sla_metrics': _CollectSLAMetrics(vm),
       'specjbb_numa_aware': FLAGS.specjbb_numa_aware,
+      'specjbb_gc_type': _SPECJBB_GC_TYPE.value,
+      'specjbb_always_pretouch': _SPECJBB_ALWAYS_PRETOUCH.value,
   }
   vm.PullFile(vm_util.GetTempDir(), _LOG_FILE)
   return ParseJbbOutput(stdout, metadata)
