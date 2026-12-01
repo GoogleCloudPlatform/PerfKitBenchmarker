@@ -79,6 +79,7 @@ AZURE_NVME_TYPES = [
     r'(Standard_L[0-9]+a?s_v4)',
     r'(Standard_L[0-9]+aos_v4)',
     r'(Standard_L[0-9]+[ap]s_v5)',
+    r'(Standard_L[0-9]+i?aos_v5)',
     r'(Standard_D[0-9]+[ap]?ds_v6)',
     r'(Standard_D[0-9]+[ap]?ds_v7)',
     r'(Standard_HB[0-9]+(-[0-9]+)?rs_v4)',
