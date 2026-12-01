@@ -14,6 +14,7 @@
 
 import base64
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -24,12 +25,14 @@ import urllib.request
 
 from absl import flags
 from absl.testing import flagsaver
+from absl.testing import parameterized
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import resource
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.configs import benchmark_config_spec
 from perfkitbenchmarker.configs import option_decoders
+from perfkitbenchmarker.linux_packages import pgadapter
 
 # Register GCP flags (such as --spanner_omni_gcs_backup_bucket) at import time
 # so PkbCommonTestCase's flagsaver snapshot preserves them across tests.
@@ -99,6 +102,14 @@ class FakeSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
     return [f'--fake-bucket={bucket}'] if bucket else []
 
 
+class _PicklableDummyVm:
+  """Minimal picklable VM stub for testing cluster + query tools pickling."""
+
+  name = 'dummy-vm'
+  zone = 'us-central1-a'
+  machine_type = 'n2-standard-32'
+
+
 def _Pod(name, ip, ready=True, **metadata):
   return {
       'metadata': {'name': name, **metadata},
@@ -136,9 +147,8 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
         )
     )
     self.enter_context(mock.patch.object(time, 'sleep', autospec=True))
-    self.enter_context(
-        flagsaver.flagsaver(kubectl='kubectl', kubeconfig='/tmp/kubeconfig')
-    )
+    FLAGS.kubectl = 'kubectl'
+    FLAGS.kubeconfig = '/tmp/kubeconfig'
     self.mock_cluster = mock.create_autospec(
         google_kubernetes_engine.BaseGkeCluster, instance=True
     )
@@ -153,11 +163,30 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
     self.mock_client_vm = mock.create_autospec(
         virtual_machine.BaseVirtualMachine, instance=True, spec_set=False
     )
+    self.mock_client_vm.name = 'pkb-client-0'
     self.mock_client_vm.zone = 'us-central1-a'
     self.mock_client_vm.machine_type = 'n2-standard-32'
     self.mock_client_vm.created = True
     self.mock_client_vm.deleted = False
-    self.mock_client_vm.RemoteCommand.return_value = ('', '')
+    self.mock_client_vm.install_packages = True
+    self.mock_client_vm._installed_packages = set()
+
+    def _DefaultRemoteCommand(cmd, *unused_args, **unused_kwargs):
+      if 'pgadapter.jar' in cmd:
+        return ('12345\n', '')
+      return ('', '')
+
+    def _DefaultRemoteCommandWithReturnCode(
+        cmd, *unused_args, **unused_kwargs
+    ):
+      if 'kill -0' in cmd:
+        return ('', '', 0)
+      return ('', '', 1)
+
+    self.mock_client_vm.RemoteCommand.side_effect = _DefaultRemoteCommand
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = (
+        _DefaultRemoteCommandWithReturnCode
+    )
 
   def _Construct(self, omni_spec, cluster=None):
     omni_cluster = FakeSpannerOmniCluster(
@@ -560,9 +589,28 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     )
     for command in all_commands:
       self.assertNotIn(password, command)
-    db_create_cmd = mock_kubectl.call_args_list[-1][0][0]
+    exec_cmds = [
+        c[0][0] for c in mock_kubectl.call_args_list if c[0][0][0] == 'exec'
+    ]
+    db_create_cmd = exec_cmds[-1]
     self.assertIn('databases', db_create_cmd)
     self.assertIn('--database-dialect=POSTGRESQL', db_create_cmd)
+    self.assertEqual(
+        self.mock_client_vm.Install.call_args_list,
+        [mock.call('postgres_client')],
+    )
+    self.assertTrue(
+        any(
+            'pgadapter-v0.56.4.tar.gz' in c.args[0]
+            for c in self.mock_client_vm.RemoteCommand.call_args_list
+        )
+    )
+    self.assertTrue(
+        any(
+            'pgadapter.jar' in c.args[0]
+            for c in self.mock_client_vm.RemoteCommand.call_args_list
+        )
+    )
     self.assertEqual(os.listdir(self.temp_dir), [])
 
   def _RootPods(self, zones, per_zone):
@@ -701,14 +749,6 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     cluster = self._Construct(_Spec(), self.mock_cluster)
     self.assertEqual(cluster.replicas_per_zone, 2)
     self.assertEqual(cluster.root_servers_per_zone, 2)
-
-  def testMetadataWithoutClientVmOmitsClientFields(self):
-    metadata = FakeSpannerOmniCluster(
-        _Spec(replicas_per_zone=1), self.mock_cluster
-    ).GetResourceMetadata()
-
-    self.assertNotIn('omni_client_zone', metadata)
-    self.assertNotIn('omni_client_machine_type', metadata)
 
   def testRootServersDefaultToServersPerZoneWhenFewerThanThree(self):
     cluster = self._Construct(_Spec(), self.mock_cluster)
@@ -886,7 +926,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     ):
       self._NewCluster(prepared=False)._IsBootstrapJobComplete()
 
-  def testDeleteWaitsForBoundPvs(self):
+  def testDeleteStopsPgAdapterAndWaitsForBoundPvs(self):
     self.mock_run_kubectl.side_effect = lambda cmd, **_: (
         ('pvc-1 pvc-2', '', 0) if cmd[:2] == ['get', 'pvc'] else ('', '', 0)
     )
@@ -894,6 +934,9 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     cluster = self._NewCluster()
     cluster._Delete()
 
+    self.mock_client_vm.RemoteCommand.assert_called_once_with(
+        'fuser -k 5432/tcp', ignore_failure=True
+    )
     self.mock_helm.assert_called_once_with(
         ['uninstall', 'spanner-omni', '--namespace', 'spanner-ns'],
         raise_on_failure=False,
@@ -993,14 +1036,40 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     self.assertFalse(cluster._IsDeleting())
     self.assertEqual(cluster._bound_pv_names, [])
 
-  def testDeleteSkipsPvWaitWithoutClaims(self):
+  def testDeleteSkipsPvWaitWithoutClaimsAndDeletedClientVm(self):
     self.mock_run_kubectl.return_value = ('', '', 0)
+    self.mock_client_vm.deleted = True
 
     self._NewCluster()._Delete()
 
+    self.mock_client_vm.RemoteCommand.assert_not_called()
     commands = [c.args[0] for c in self.mock_run_kubectl.call_args_list]
     self.assertFalse(any(cmd[0] == 'wait' for cmd in commands))
     self.assertIn(['delete', 'pvc', '--all', '-n', 'spanner-ns'], commands)
+
+  def testDeleteContinuesWhenStopPgAdapterRaises(self):
+    self.mock_run_kubectl.return_value = ('', '', 0)
+    self.mock_client_vm.RemoteCommand.side_effect = (
+        errors.VirtualMachine.RemoteCommandError('ssh down')
+    )
+
+    self._NewCluster()._Delete()
+
+    self.mock_helm.assert_called_once()
+    commands = [c.args[0] for c in self.mock_run_kubectl.call_args_list]
+    self.assertIn(['delete', 'pvc', '--all', '-n', 'spanner-ns'], commands)
+
+  def testDeleteWithoutClientVmSkipsStopPgAdapter(self):
+    self.mock_run_kubectl.return_value = ('', '', 0)
+    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    mock_stop = self.enter_context(
+        mock.patch.object(cluster, 'StopPgAdapter', autospec=True)
+    )
+
+    cluster._Delete()
+
+    mock_stop.assert_not_called()
+    self.mock_helm.assert_called_once()
 
   def testEnsureNamespaceExistsRaisesOnUnexpectedError(self):
     self.mock_run_kubectl.return_value = ('', 'Error (Forbidden)', 1)
@@ -1106,6 +1175,22 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     self.assertEqual(metadata['omni_client_machine_type'], 'n2-standard-32')
     self.assertEqual(metadata['omni_client_zone'], 'us-central1-a')
     self.assertEqual(metadata['omni_version'], '2026.r5')
+    self.assertNotIn('omni_pgadapter_jvm_args', metadata)
+
+    with flagsaver.flagsaver(spanner_omni_pgadapter_jvm_args='  -Xms2g  '):
+      self.assertEqual(
+          cluster.GetResourceMetadata()['omni_pgadapter_jvm_args'], '-Xms2g'
+      )
+    with flagsaver.flagsaver(spanner_omni_pgadapter_jvm_args='   '):
+      self.assertNotIn(
+          'omni_pgadapter_jvm_args', cluster.GetResourceMetadata()
+      )
+
+  def testGetResourceMetadataWithoutClientVmRaises(self):
+    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+
+    with self.assertRaises(AssertionError):
+      cluster.GetResourceMetadata()
 
 
 class PodEndpointsTest(SpannerOmniClusterTestBase):
@@ -1260,9 +1345,21 @@ class CliTest(SpannerOmniClusterTestBase):
     )
     cluster = self._NewCluster()
     cluster.container_cluster = None  # pyrefly: ignore[bad-assignment]
-    cluster._client_vm = None
+    dummy_vm = _PicklableDummyVm()
+    cluster.SetVms({'clients': [dummy_vm]})  # pyrefly: ignore[bad-argument-type]
+    vm_state = cluster._GetClientVmState(dummy_vm)  # pyrefly: ignore[bad-argument-type]
+    vm_state.tools_installed = True
+    vm_state.hosts_configured = True
+    vm_state.password_pushed = True
     unpickled = pickle.loads(pickle.dumps(cluster))  # pylint: disable=g-unsafe-pickle-load
     self.assertIsNone(unpickled._admin_password)
+    unpickled_state = unpickled._client_vm_states[dummy_vm.name]
+    self.assertTrue(unpickled_state.tools_installed)
+    self.assertFalse(unpickled_state.hosts_configured)
+    self.assertFalse(unpickled_state.password_pushed)
+    self.assertTrue(vm_state.hosts_configured)
+    self.assertTrue(vm_state.password_pushed)
+    self.assertIs(unpickled.client_vm_query_tools.cluster, unpickled)
     self.assertEqual(cluster._admin_password, 'Test-Password-123')
     self.assertEqual(unpickled._GetAdminPassword(), 'From-Secret-1')
     mock_kubectl.assert_called_once()
@@ -1275,6 +1372,11 @@ class CliTest(SpannerOmniClusterTestBase):
       _ = cluster.first_pod_name
 
   def testRestoreHandlesAlreadyExistsAndWaitsForStrictReadyState(self):
+    refreshed_pods = _PodsJson(
+        _Pod('spanner-a-rt-0', '10.68.0.99'),
+        _Pod('spanner-b-rt-0', '10.68.1.5'),
+        _Pod('spanner-c-rt-0', '10.68.2.5'),
+    )
     mock_kubectl = self._MockKubectl(
         side_effect=[
             ('', 'ERROR: ALREADY_EXISTS: backup restored-backup', 1),
@@ -1283,17 +1385,23 @@ class CliTest(SpannerOmniClusterTestBase):
             ('', 'ERROR: ALREADY_EXISTS: database benchbase', 1),
             ('state: READY_OPTIMIZING', '', 0),
             ('state: READY', '', 0),
+            (refreshed_pods, '', 0),
         ]
     )
     self._MockLogin()
     cluster = self._NewCluster(
         fake_bucket='test-bucket', backup_descriptor_id='desc-456'
     )
+    cluster._GetClientVmState(self.mock_client_vm).hosts_configured = True
 
     cluster._RestoreDatabaseFromBackup('benchbase')
 
     self.assertTrue(cluster.spanner_restored)
-    self.assertEqual(mock_kubectl.call_count, 6)
+    self.assertEqual(cluster.pod_endpoints[0], ('spanner-a-rt-0', '10.68.0.99'))
+    self.assertFalse(
+        cluster._GetClientVmState(self.mock_client_vm).hosts_configured
+    )
+    self.assertEqual(mock_kubectl.call_count, 7)
     cli_commands = [' '.join(c[0][0]) for c in mock_kubectl.call_args_list]
     self.assertIn('backups import restored-backup', cli_commands[0])
     self.assertIn('backups describe restored-backup', cli_commands[1])
@@ -1301,6 +1409,7 @@ class CliTest(SpannerOmniClusterTestBase):
     self.assertIn('databases restore', cli_commands[3])
     self.assertIn('databases describe benchbase', cli_commands[4])
     self.assertIn('databases describe benchbase', cli_commands[5])
+    self.assertIn('get pods', cli_commands[6])
 
   def testRestoreRetriesOnTransientExecDisconnectAndRelogins(self):
     self.mock_cluster.zones = ['us-central1-a']
@@ -1315,6 +1424,7 @@ class CliTest(SpannerOmniClusterTestBase):
             ('state: READY_OPTIMIZING', '', 0),
             ('state: READY_OPTIMIZING', '', 0),
             ('state: READY', '', 0),
+            (_PodsJson(_Pod('spanner-a-rt-0', '10.68.0.5')), '', 0),
         ]
     )
     mock_login = self._MockLogin()
@@ -1325,7 +1435,7 @@ class CliTest(SpannerOmniClusterTestBase):
     cluster._RestoreDatabaseFromBackup('benchbase')
 
     self.assertTrue(cluster.spanner_restored)
-    self.assertEqual(mock_kubectl.call_count, 8)
+    self.assertEqual(mock_kubectl.call_count, 9)
     self.assertEqual(mock_login.call_count, 2)
 
   def testRestoreHandlesActiveBackupAlreadyExistsOnImport(self):
@@ -1342,6 +1452,15 @@ class CliTest(SpannerOmniClusterTestBase):
             ('state: READY', '', 0),
             ('Database restore in progress.', '', 0),
             ('state: READY', '', 0),
+            (
+                _PodsJson(
+                    _Pod('spanner-a-rt-0', '10.68.0.5'),
+                    _Pod('spanner-b-rt-0', '10.68.1.5'),
+                    _Pod('spanner-c-rt-0', '10.68.2.5'),
+                ),
+                '',
+                0,
+            ),
         ]
     )
     self._MockLogin()
@@ -1375,6 +1494,11 @@ class CliTest(SpannerOmniClusterTestBase):
     self.assertFalse(cluster.spanner_restored)
 
   def testWaitUntilResourceReadyTimesOutWithLastState(self):
+    self.enter_context(
+        mock.patch.object(
+            time, 'time', side_effect=itertools.count(0.0, 2.0).__next__
+        )
+    )
     self._MockKubectl(return_value=('state: CREATING', '', 0))
     cluster = self._NewCluster()
 
@@ -1835,6 +1959,403 @@ class CliTest(SpannerOmniClusterTestBase):
         errors.Benchmarks.RunError, 'Spanner Omni operation op failed'
     ):
       self._NewCluster().WaitForDatabaseOperation('op', 'benchbase')
+
+
+class ClientTest(SpannerOmniClusterTestBase):
+
+  def setUp(self):
+    super().setUp()
+    self.mock_kubectl = self._MockKubectl(
+        return_value=(
+            _PodsJson(
+                _Pod('spanner-a-rt-0', '10.68.0.5'),
+                _Pod('spanner-b-rt-0', '10.68.1.5'),
+                _Pod('spanner-c-rt-0', '10.68.2.5'),
+            ),
+            '',
+            0,
+        )
+    )
+
+  def _StartCommand(self):
+    return next(
+        call.args[0]
+        for call in reversed(self.mock_client_vm.RemoteCommand.call_args_list)
+        if 'pgadapter.jar' in call.args[0]
+    )
+
+  @flagsaver.flagsaver(
+      spanner_omni_pgadapter_jvm_args=(
+          '-Xms8g -Xmx8g -XX:+UseG1GC -XX:ParallelGCThreads=8'
+      )
+  )
+  def testStartPgAdapterWithoutSessionsKeepsDynamicChannels(self):
+    pushed_passwords = []
+
+    def _PushFile(local_path, unused_remote_path):
+      with open(local_path) as f:
+        pushed_passwords.append(f.read())
+
+    self.mock_client_vm.PushFile.side_effect = _PushFile
+
+    self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+
+    start_cmd = self._StartCommand()
+    self.assertIn('-s 5432', start_cmd)
+    self.assertIn('-d benchbase', start_cmd)
+    self.assertIn('-e spanner-a-rt-0.pod.spanner-ns:15000', start_cmd)
+    self.assertIn(
+        'type=omni;username=admin;password=$(cat /tmp/omni_tls/admin_pw.txt)',
+        start_cmd,
+    )
+    self.assertIn('-Xms8g -Xmx8g', start_cmd)
+    self.assertNotIn('Test-Password-123', start_cmd)
+    self.assertNotIn('minSessions', start_cmd)
+    self.assertNotIn('numChannels', start_cmd)
+    self.assertEqual(pushed_passwords, ['Test-Password-123'])
+    rc_cmds = [
+        call.args[0]
+        for call in (
+            self.mock_client_vm.RemoteCommandWithReturnCode.call_args_list
+        )
+    ]
+    self.assertLen(rc_cmds, 2)
+    self.assertIn('fuser 5432/tcp', rc_cmds[0])
+    self.assertNotIn('kill -0', rc_cmds[0])
+    self.assertIn(
+        'psql -w -h localhost -p 5432 -U admin -d benchbase -c "SELECT 1"',
+        rc_cmds[1],
+    )
+    self.assertIn('kill -0 12345', rc_cmds[1])
+    self.assertTrue(
+        all(
+            call.kwargs['timeout'] == 10
+            for call in (
+                self.mock_client_vm.RemoteCommandWithReturnCode.call_args_list
+            )
+        )
+    )
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertTrue(any('/etc/hosts' in cmd for cmd in remote_cmds))
+    self.assertEqual(os.listdir(self.temp_dir), [])
+
+  def testStartPgAdapterRaisesWithLogTailWhenNotReady(self):
+    self.enter_context(
+        mock.patch.object(
+            time, 'time', side_effect=itertools.count(0.0, 100.0).__next__
+        )
+    )
+
+    def _RemoteCommand(cmd, *unused_args, **unused_kwargs):
+      if 'pgadapter.jar' in cmd:
+        return ('12345\n', '')
+      if cmd.startswith('tail'):
+        return ('UNAUTHENTICATED: bad password', '')
+      return ('', '')
+
+    def _RemoteCommandWithReturnCode(cmd, *unused_args, **unused_kwargs):
+      if 'psql ' in cmd:
+        return ('', 'psql: connection refused', 1)
+      return ('', '', 1)
+
+    self.mock_client_vm.RemoteCommand.side_effect = _RemoteCommand
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = (
+        _RemoteCommandWithReturnCode
+    )
+
+    with self.assertRaisesRegex(
+        errors.Resource.CreationError,
+        r'(?s)PGAdapter not ready on port 5432.*connection refused.*'
+        r'bad password',
+    ):
+      self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertIn('kill 12345', remote_cmds)
+    self.assertEqual(remote_cmds[-1], 'fuser -k 5432/tcp')
+
+  def testStartPgAdapterFailsFastWhenJavaExitsEarly(self):
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = [
+        ('', '', 1),
+        ('', '', 2),
+    ]
+
+    with self.assertRaisesRegex(
+        errors.Resource.CreationError, 'process 12345 exited'
+    ):
+      self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+    self.assertEqual(
+        self.mock_client_vm.RemoteCommandWithReturnCode.call_count, 2
+    )
+
+  def testStartPgAdapterKillsPidWhenPsqlMissing(self):
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = [
+        ('', '', 1),
+        ('', 'psql: not found', 127),
+    ]
+
+    with self.assertRaisesRegex(errors.Resource.CreationError, 'exit 127'):
+      self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertIn('kill 12345', remote_cmds)
+    self.assertEqual(remote_cmds[-1], 'fuser -k 5432/tcp')
+
+  def testStartPgAdapterRetriesSshErrorsAndTimeoutsDuringPortAndReadyChecks(
+      self,
+  ):
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = [
+        errors.VmUtil.IssueCommandTimeoutError('port probe timed out'),
+        ('', 'ssh failed', 255),
+        ('', '', 1),
+        errors.VmUtil.IssueCommandTimeoutError('ready probe timed out'),
+        ('', 'ssh failed', 255),
+        ('', '', 0),
+    ]
+
+    self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+    self.assertEqual(
+        self.mock_client_vm.RemoteCommandWithReturnCode.call_count, 6
+    )
+
+  def testStartPgAdapterRaisesCreationErrorWhenPortNeverFrees(self):
+    self.enter_context(
+        mock.patch.object(
+            time, 'time', side_effect=itertools.count(0.0, 100.0).__next__
+        )
+    )
+    self.mock_client_vm.RemoteCommandWithReturnCode.side_effect = None
+    self.mock_client_vm.RemoteCommandWithReturnCode.return_value = ('', '', 0)
+
+    with self.assertRaisesRegex(
+        errors.Resource.CreationError,
+        r'Port 5432 did not become free.*not yet free',
+    ):
+      self._NewCluster().StartPgAdapter(self.mock_client_vm, 'benchbase')
+
+  def testStartPgAdapterRewritesHostsWhenPodEndpointsChange(self):
+    cluster = self._NewCluster()
+    cluster.StartPgAdapter(self.mock_client_vm, 'benchbase')
+
+    self.mock_kubectl.return_value = (
+        _PodsJson(
+            _Pod('spanner-a-rt-0', '10.68.0.99'),
+            _Pod('spanner-b-rt-0', '10.68.1.5'),
+            _Pod('spanner-c-rt-0', '10.68.2.5'),
+        ),
+        '',
+        0,
+    )
+    cluster.WaitForPodsReady()
+    cluster.StartPgAdapter(self.mock_client_vm, 'benchbase')
+
+    hosts_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+        if '/etc/hosts' in call.args[0]
+    ]
+    self.assertLen(hosts_cmds, 2)
+    self.assertIn('10.68.0.99 spanner-a-rt-0.pod.spanner-ns', hosts_cmds[1])
+
+  def testStartPgAdapterQuotesDatabaseAndSetsSessions(self):
+    cluster = self._NewCluster()
+    cluster.StartPgAdapter(self.mock_client_vm, 'sb test', sessions=100)
+
+    start_cmd = self._StartCommand()
+    self.assertIn("-d 'sb test'", start_cmd)
+    self.assertIn(';minSessions=100;maxSessions=5000', start_cmd)
+
+    cluster.StartPgAdapter(self.mock_client_vm, 'sb test', sessions=6000)
+    self.assertIn(';minSessions=6000;maxSessions=6000', self._StartCommand())
+
+  def testSetVmsRejectsMultipleClientVms(self):
+    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    with self.assertRaisesRegex(
+        errors.Config.InvalidValue, 'only supports 1 VM'
+    ):
+      cluster.SetVms({'clients': [self.mock_client_vm, self.mock_client_vm]})
+
+  def testQueryToolsConnect(self):
+    cluster = self._NewCluster()
+    self.assertEqual(
+        cluster.GetResourceMetadata()['omni_pgadapter_version'],
+        '0.56.4',
+    )
+
+    cluster.client_vm_query_tools.Connect(sessions=250, database_name='sbtest')
+    start_cmd = self._StartCommand()
+    self.assertIn('-d sbtest', start_cmd)
+    self.assertIn(';minSessions=250;maxSessions=5000', start_cmd)
+    self.assertNotIn('numChannels', start_cmd)
+
+    cluster.client_vm_query_tools.Connect(sessions=0, database_name='sbtest')
+    zero_cmd = self._StartCommand()
+    self.assertNotIn('minSessions', zero_cmd)
+    self.assertNotIn('maxSessions', zero_cmd)
+
+    # Repeated Connect() calls do not re-poll pods, rewrite /etc/hosts, or
+    # re-push the admin password file.
+    self.mock_kubectl.assert_not_called()
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertEqual(sum(1 for cmd in remote_cmds if '/etc/hosts' in cmd), 1)
+    self.assertEqual(self.mock_client_vm.PushFile.call_count, 1)
+
+  def testQueryToolsInstallPackagesSetsUpClientAndPostgresClientIdempotently(
+      self,
+  ):
+    cluster = self._NewCluster()
+
+    cluster.client_vm_query_tools.InstallPackages()
+    cluster.client_vm_query_tools.InstallPackages()
+
+    self.assertEqual(
+        self.mock_client_vm.Install.call_args_list,
+        [mock.call('postgres_client')],
+    )
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertEqual(
+        sum(
+            1
+            for cmd in remote_cmds
+            if 'wget -O pgadapter-v0.56.4.tar.gz' in cmd
+        ),
+        1,
+    )
+    self.assertEqual(
+        sum(1 for cmd in remote_cmds if 'keytool -importcert' in cmd), 1
+    )
+    self.assertEqual(sum(1 for cmd in remote_cmds if '/etc/hosts' in cmd), 1)
+    self.assertEqual(sum(1 for cmd in remote_cmds if 'pgadapter.jar' in cmd), 2)
+
+  def testClientPropertiesWithoutSetVmsRaise(self):
+    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    for attr in ('client_vm', 'client_vm_query_tools'):
+      with self.subTest(attr=attr):
+        with self.assertRaisesRegex(
+            errors.Resource.CreationError, 'no client VM; call SetVms'
+        ):
+          getattr(cluster, attr)
+
+  def testConfigureClientPodHostsWritesHostsBlock(self):
+    cluster = self._NewCluster()
+    cluster.pod_endpoints = [
+        ('spanner-a-rt-0', '10.68.0.5'),
+        ('spanner-b-rt-0', '10.68.1.6'),
+    ]
+
+    cluster.ConfigureClientPodHosts(self.mock_client_vm)
+
+    hosts_cmd = self.mock_client_vm.RemoteCommand.call_args[0][0]
+    self.assertIn('/etc/hosts', hosts_cmd)
+    self.assertIn('10.68.1.6 spanner-b-rt-0.pod.spanner-ns', hosts_cmd)
+
+  def testConfigureClientPodHostsWaitsForPodsWhenUnknown(self):
+    cluster = self._NewCluster()
+    cluster.pod_endpoints = []
+
+    def _SetEndpoints():
+      cluster.pod_endpoints = [('spanner-a-rt-0', '10.68.0.5')]
+      return cluster.pod_endpoints
+
+    with mock.patch.object(
+        cluster, 'WaitForPodsReady', autospec=True, side_effect=_SetEndpoints
+    ) as mock_wait:
+      cluster.ConfigureClientPodHosts(self.mock_client_vm)
+
+    mock_wait.assert_called_once_with()
+    self.assertIn(
+        '10.68.0.5 spanner-a-rt-0.pod.spanner-ns',
+        self.mock_client_vm.RemoteCommand.call_args[0][0],
+    )
+
+  def testInstallClientToolsInstallsPgAdapterAndImportsCa(self):
+    self._NewCluster().InstallClientTools(self.mock_client_vm)
+
+    self.assertEqual(
+        self.mock_client_vm.Install.call_args_list,
+        [mock.call('postgres_client')],
+    )
+    self.mock_client_vm.InstallPackages.assert_called_once_with(
+        'default-jre psmisc'
+    )
+    self.assertIn('pgadapter', self.mock_client_vm._installed_packages)
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertTrue(
+        any('pgadapter-v0.56.4.tar.gz' in cmd for cmd in remote_cmds)
+    )
+    self.assertTrue(any('keytool -importcert' in cmd for cmd in remote_cmds))
+
+  def testInstallClientToolsSkipsPackageInstallWhenDisabled(self):
+    self.mock_client_vm.install_packages = False
+    self._NewCluster().InstallClientTools(self.mock_client_vm)
+
+    self.mock_client_vm.InstallPackages.assert_not_called()
+    self.assertNotIn('pgadapter', self.mock_client_vm._installed_packages)
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertFalse(any('pgadapter-v' in cmd for cmd in remote_cmds))
+    self.assertTrue(any('keytool -importcert' in cmd for cmd in remote_cmds))
+
+  def testPgAdapterDefaultVersionStaysPinnedForCloudSpanner(self):
+    pgadapter.AptInstall(self.mock_client_vm)
+
+    self.mock_client_vm.InstallPackages.assert_called_once_with(
+        'default-jre psmisc'
+    )
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertTrue(
+        any('pgadapter-v0.53.0.tar.gz' in cmd for cmd in remote_cmds)
+    )
+
+  def testPgAdapterStartOmitsEmptyJvmArgsSpace(self):
+    pgadapter.Start(
+        self.mock_client_vm,
+        database_name='benchbase',
+        endpoint='host:15000',
+        jdbc_props='type=omni',
+        username='admin',
+    )
+
+    self.assertIn('nohup java -jar pgadapter.jar', self._StartCommand())
+
+  @parameterized.named_parameters(
+      ('semicolon', 'pw;extra=1'),
+      ('double_quote', 'pw"quote'),
+      ('newline', 'pw\nline'),
+      ('carriage_return', 'pw\rline'),
+  )
+  def testStartPgAdapterRejectsUnsupportedPasswordChars(self, bad_password):
+    cluster = self._NewCluster()
+    cluster._admin_password = bad_password
+
+    with self.assertRaisesRegex(
+        errors.Resource.CreationError, 'unsupported in PGAdapter JDBC'
+    ) as ctx:
+      cluster.StartPgAdapter(self.mock_client_vm, 'benchbase')
+
+    self.assertNotIn(bad_password, str(ctx.exception))
+    self.mock_client_vm.PushFile.assert_not_called()
 
 
 if __name__ == '__main__':

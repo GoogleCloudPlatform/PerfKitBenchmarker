@@ -19,7 +19,8 @@ client VM in the same VPC, both initialized by PKB.
 `BaseSpannerOmniCluster` holds the cloud-agnostic logic: it deploys a
 multi-zone Spanner Omni cluster via Helm in secure TLS mode with password
 authentication and manages PostgreSQL-dialect databases through the Spanner
-Omni CLI running inside a Spanner pod. Provider subclasses (e.g.
+Omni CLI running inside a Spanner pod. Clients connect through PGAdapter
+(`type=omni`) on the client VM. Provider subclasses (e.g.
 `providers/gcp/gcp_spanner_omni_cluster.py`) supply the license key, storage
 class, and backup storage integration.
 """
@@ -29,22 +30,26 @@ import base64
 import collections
 from collections.abc import Iterator, Sequence
 import contextlib
+import dataclasses
 import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
 from typing import Any
 import urllib.request
 
+from absl import flags
 from perfkitbenchmarker import db_util
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import resource
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.linux_packages import pgadapter
 from perfkitbenchmarker.resources import spanner_omni_cluster_spec
 from perfkitbenchmarker.resources.container_service import container_cluster
 from perfkitbenchmarker.resources.container_service import helm
@@ -55,6 +60,14 @@ import yaml
 RELEASE_NAME: str = 'spanner-omni'
 NAMESPACE: str = 'spanner-ns'
 EXTERNAL_STORAGE_ID: str = 'backup-storage'
+PGADAPTER_PORT: int = pgadapter.DEFAULT_PORT
+_PGADAPTER_VERSION: str = '0.56.4'
+_PGADAPTER_JVM_ARGS = flags.DEFINE_string(
+    'spanner_omni_pgadapter_jvm_args',
+    '',
+    'Optional JVM heap and GC arguments passed to PGAdapter on the client VM.',
+)
+_PGADAPTER_MAX_SESSIONS: int = 5000
 _DATABASE_DIALECT: str = 'POSTGRESQL'
 _BACKUP_RETENTION_PERIOD: str = '365d'
 _ADMIN_USERNAME: str = 'admin'
@@ -112,6 +125,20 @@ _CLI_TARBALL_URL_TEMPLATE: str = (
 _CLIENT_CLI_DIR: str = '/tmp/spanner_omni_cli'
 _CLIENT_TLS_DIR: str = '/tmp/omni_tls'
 _CLIENT_TLS_SECRETS_FILE: str = f'{_CLIENT_TLS_DIR}/tls_secrets.json'
+_CLIENT_TRUSTSTORE_PATH: str = '/tmp/omni_tls/truststore.jks'
+# Protects only the public CA certificate in the JKS truststore.
+_CLIENT_TRUSTSTORE_PASSWORD: str = 'changeit'
+_CLIENT_ADMIN_PASSWORD_FILE: str = '/tmp/omni_tls/admin_pw.txt'
+_HOSTS_MARKER_BEGIN: str = '# BEGIN SPANNER OMNI PODS'
+_HOSTS_MARKER_END: str = '# END SPANNER OMNI PODS'
+# Removes complete BEGIN..END marker blocks while preserving lines after an
+# unmatched BEGIN marker and ensuring every existing line ends with a newline.
+_HOSTS_STRIP_AWK_SCRIPT: str = (
+    r'$0==b{if(in_blk) printf "%s",buf; in_blk=1; buf=$0"\n"; next} '
+    r'in_blk{if($0==e){in_blk=0; buf=""; next} buf=buf $0"\n"; next} '
+    r'{print} '
+    r'END{if(in_blk) printf "%s",buf}'
+)
 
 
 def ResolveLatestOmniReleaseVersion(version: str | None = None) -> str:
@@ -257,6 +284,68 @@ def _PrivateTempFile(filename: str, content: str | bytes) -> Iterator[str]:
       os.remove(path)
 
 
+@dataclasses.dataclass
+class _ClientVmState:
+  """Per-client-VM setup flags cached across calls on the same cluster."""
+
+  tools_installed: bool = False
+  hosts_configured: bool = False
+  password_pushed: bool = False
+
+  def __getstate__(self) -> dict[str, bool]:
+    # Preserve `tools_installed` across stage pickling so later stages do not
+    # re-extract `pgadapter.jar` over a running process, while re-syncing
+    # `/etc/hosts` and the admin password file on reconnect.
+    return {
+        'tools_installed': self.tools_installed,
+        'hosts_configured': False,
+        'password_pushed': False,
+    }
+
+
+class SpannerOmniPostgresQueryTools(
+    sql_engine_utils.SpannerPostgresCliQueryTools
+):
+  """`SpannerPostgresCliQueryTools` backed by `BaseSpannerOmniCluster`."""
+
+  def __init__(
+      self,
+      vm: virtual_machine.BaseVirtualMachine,
+      cluster: 'BaseSpannerOmniCluster',
+  ):
+    self.cluster = cluster
+    connection_properties = sql_engine_utils.DbConnectionProperties(
+        engine=sql_engine_utils.SPANNER_POSTGRES,
+        engine_version='',
+        endpoint='localhost',
+        port=PGADAPTER_PORT,
+        database_username=_ADMIN_USERNAME,
+        database_password='',
+        instance_name=RELEASE_NAME,
+        database_name=cluster.database_name,
+        project=None,
+    )
+    super().__init__(vm, connection_properties)
+    self.vm: virtual_machine.BaseVirtualMachine = vm
+
+  def Connect(
+      self,
+      sessions: int | None = None,
+      database_name: str = '',
+  ) -> None:
+    """Starts PGAdapter on `self.vm` in `type=omni` mode for `database_name`."""
+    self.cluster.StartPgAdapter(
+        self.vm,
+        database_name or self.cluster.database_name,
+        sessions=sessions or 0,
+    )
+
+  def InstallPackages(self) -> None:
+    """Installs client tools and `psql` on `self.vm` and connects PGAdapter."""
+    self.cluster.InstallClientTools(self.vm)
+    self.Connect()
+
+
 class BaseSpannerOmniCluster(resource.BaseResource):
   """A multi-zone Spanner Omni cluster deployed on Kubernetes via Helm.
 
@@ -268,8 +357,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     * `_IsReady`: all Spanner pods are Ready and the bootstrap job completed.
     * `_PostCreate`: logs into the CLI, registers external backup storage and
       restores the database from a backup or creates an empty database.
-    * `_Delete`: uninstalls the release and deletes the PVCs so the
-      underlying persistent disks do not leak.
+    * `_Delete`: stops PGAdapter, uninstalls the release and deletes the PVCs
+      so the underlying persistent disks do not leak.
 
   Provider subclasses set `CLOUD`, `HELM_PLATFORM` and `STORAGE_CLASS` and
   implement `_FetchLicenseKeyFile`, `_GetRegionFromZone`, and
@@ -279,8 +368,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   Attributes:
     spec: The `SpannerOmniClusterSpec`.
     container_cluster: The Kubernetes cluster hosting Spanner Omni.
-    client_vm: The client VM running the Spanner CLI (for certificates);
-      attached by `SetVms` from the `client_vm_group` VM group.
+    client_vm: The client VM running the Spanner CLI (for certificates) and
+      PGAdapter; attached by `SetVms` from the `client_vm_group` VM group.
     database_name: The PostgreSQL-dialect database created or restored.
     omni_version: The resolved Spanner Omni release version tag.
     pod_endpoints: Sorted `(pod_name, pod_ip)` tuples of the Spanner pods; the
@@ -307,7 +396,9 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     super().__init__()
     self.spec = omni_spec
     self.container_cluster = cluster
-    self._client_vm: virtual_machine.BaseVirtualMachine | None = None
+    # 1:1 with attached client VMs; list matches `BaseRelationalDb` so future
+    # multi-client-VM support keeps the same contract (`SetVms` enforces 1 VM).
+    self.client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
     self.database_name = omni_spec.database_name
     self.omni_version: str | None = omni_spec.version
     self.pod_endpoints: list[tuple[str, str]] = []
@@ -315,6 +406,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     self.restore_duration_sec: float | None = None
     self._admin_password: str | None = None
     self._bound_pv_names: list[str] = []
+    self._client_vm_states: dict[str, _ClientVmState] = {}
 
   def SetVms(
       self, vm_groups: dict[str, list[virtual_machine.BaseVirtualMachine]]
@@ -325,7 +417,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       vm_groups: The benchmark's VM groups, keyed by group name.
 
     Raises:
-      errors.Config.InvalidValue: If the client VM group is missing or empty.
+      errors.Config.InvalidValue: If the client VM group is missing, empty, or
+        contains more than one VM.
     """
     group_name = self.spec.client_vm_group
     client_vms = vm_groups.get(group_name)
@@ -333,7 +426,34 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       raise errors.Config.InvalidValue(
           f'spanner_omni_cluster requires the {group_name!r} vm_group.'
       )
-    self._client_vm = client_vms[0]
+    if len(client_vms) > 1:
+      raise errors.Config.InvalidValue(
+          f'spanner_omni_cluster only supports 1 VM in {group_name!r}; got'
+          f' {len(client_vms)}.'
+      )
+    self.client_vms_query_tools = [
+        SpannerOmniPostgresQueryTools(vm, self) for vm in client_vms
+    ]
+
+  def _GetClientVmState(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> _ClientVmState:
+    return self._client_vm_states.setdefault(client_vm.name, _ClientVmState())
+
+  @property
+  def client_vms(self) -> list[virtual_machine.BaseVirtualMachine]:
+    """Client VMs attached by `SetVms` (1:1 with `client_vms_query_tools`)."""
+    return [qt.vm for qt in self.client_vms_query_tools]
+
+  @property
+  def client_vm_query_tools(self) -> SpannerOmniPostgresQueryTools:
+    """Returns query tools for the primary client VM (`relational_db` hook)."""
+    if not self.client_vms_query_tools:
+      raise errors.Resource.CreationError(
+          'Spanner Omni cluster has no client VM; call SetVms(vm_groups)'
+          ' before using it.'
+      )
+    return self.client_vms_query_tools[0]
 
   @property
   def client_vm(self) -> virtual_machine.BaseVirtualMachine:
@@ -342,16 +462,12 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     Raises:
       errors.Resource.CreationError: If `SetVms` has not attached a client VM.
     """
-    if self._client_vm is None:
-      raise errors.Resource.CreationError(
-          'Spanner Omni cluster has no client VM; call SetVms(vm_groups)'
-          ' before using it.'
-      )
-    return self._client_vm
+    return self.client_vm_query_tools.vm
 
   def __getstate__(self) -> dict[str, Any]:
     # Never pickle the admin password; it is re-read from the Kubernetes
-    # Secret when needed in a later stage.
+    # Secret when needed in a later stage. `_ClientVmState.__getstate__` keeps
+    # `tools_installed` and resets `hosts_configured` / `password_pushed`.
     state = self.__dict__.copy()
     state['_admin_password'] = None
     return state
@@ -470,8 +586,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   @property
   def client_zone(self) -> str | None:
     """The client VM's zone, falling back to the first cluster zone."""
-    if self._client_vm is not None and self._client_vm.zone:
-      return self._client_vm.zone
+    if self.client_vms_query_tools and self.client_vms_query_tools[0].vm.zone:
+      return self.client_vms_query_tools[0].vm.zone
     zones = self.zones
     return zones[0] if zones else None
 
@@ -639,7 +755,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     return self._IsBootstrapJobComplete()
 
   def _PostCreate(self) -> None:
-    """Logs in and creates or restores the database."""
+    """Logs in, creates or restores the database, and sets up PGAdapter."""
     self.LoginSpannerCli()
     if self._ExternalStorageCliArgs():
       self._CreateExternalStorage()
@@ -647,6 +763,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       self._RestoreDatabaseFromBackup(self.database_name)
     else:
       self.CreateDatabase(self.database_name)
+    self.client_vm_query_tools.InstallPackages()
 
   def _DeleteResource(self) -> None:
     """Deletes Spanner Omni without failing the rest of the teardown.
@@ -667,12 +784,23 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       )
 
   def _Delete(self) -> None:
-    """Uninstalls Spanner Omni and deletes its PVCs (best effort).
+    """Stops PGAdapter, uninstalls Spanner Omni and deletes PVCs (best effort).
 
     Records the persistent volumes bound to the namespace's claims so
     `_IsDeleting` can wait for them to be deleted and the underlying disks do
     not leak (leaked disks exhaust quota).
     """
+    for vm in self.client_vms:
+      if vm.deleted:
+        continue
+      try:
+        self.StopPgAdapter(vm)
+      except Exception:  # pylint: disable=broad-except
+        logging.warning(
+            'Failed to stop PGAdapter on %s during teardown; continuing.',
+            vm,
+            exc_info=True,
+        )
     helm.RunHelmCommand(
         ['uninstall', RELEASE_NAME, '--namespace', NAMESPACE],
         raise_on_failure=False,
@@ -753,9 +881,11 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   def GetResourceMetadata(self) -> dict[str, Any]:
     """Returns cluster and Spanner Omni configuration metadata."""
     metadata: dict[str, Any] = {}
-    client_machine_type = (
-        self._client_vm.machine_type if self._client_vm is not None else None
+    assert self.client_vms_query_tools, (
+        'Client VMs must be attached via SetVms() before GetResourceMetadata().'
     )
+    primary_client = self.client_vms_query_tools[0].vm
+    assert primary_client is not None
     metadata.update({
         'db_engine': sql_engine_utils.SPANNER_POSTGRES,
         'omni_zones': ','.join(self.zones),
@@ -767,17 +897,17 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         'omni_storage_class': self.STORAGE_CLASS,
         'omni_data_disk_size': self.spec.data_disk_size,
         'omni_logs_disk_size': self.spec.logs_disk_size,
+        'omni_pgadapter_version': _PGADAPTER_VERSION,
         'omni_restored_from_backup': self.spanner_restored,
         'omni_run_analyze': self.spec.run_analyze,
     })
     optional_metadata = {
         'omni_cluster_machine_type': self.cluster_machine_type,
-        'omni_client_machine_type': client_machine_type,
-        'omni_client_zone': (
-            self.client_zone if self._client_vm is not None else None
-        ),
+        'omni_client_machine_type': primary_client.machine_type,
+        'omni_client_zone': self.client_zone,
         'omni_version': self.omni_version,
         'omni_chart_version': self.spec.chart_version,
+        'omni_pgadapter_jvm_args': _PGADAPTER_JVM_ARGS.value.strip() or None,
         'omni_backup_descriptor_id': self.spec.backup_descriptor_id,
         'omni_restore_duration_sec': self.restore_duration_sec,
     }
@@ -1035,7 +1165,11 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     Returns:
       Sorted list of `(pod_name, pod_ip)` tuples.
     """
-    self.pod_endpoints = self._GetReadyPodEndpoints()
+    endpoints = self._GetReadyPodEndpoints()
+    if endpoints != self.pod_endpoints:
+      for state in self._client_vm_states.values():
+        state.hosts_configured = False
+    self.pod_endpoints = endpoints
     return self.pod_endpoints
 
   # ---------------------------------------------------------------------------
@@ -1400,6 +1534,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     self._WaitUntilResourceReady('databases', database_name)
     self.restore_duration_sec = round(time.monotonic() - start_time, 2)
     self.spanner_restored = True
+    # Pods may have been rescheduled during a long restore.
+    self.WaitForPodsReady()
 
   def RunDDLQuery(
       self,
@@ -1542,6 +1678,127 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       raise errors.Benchmarks.RunError(
           f'Timed out waiting for Spanner Omni operation {operation_id}.'
       ) from e
+
+  # ---------------------------------------------------------------------------
+  # Client VM helpers (PGAdapter and pod routing).
+  # ---------------------------------------------------------------------------
+
+  def InstallClientTools(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Installs `psql` and PGAdapter and imports the Omni CA (idempotent)."""
+    state = self._GetClientVmState(client_vm)
+    if state.tools_installed:
+      return
+    # Run `vm.Install` first so `AptUpdate()` runs on fresh Debian/Ubuntu VMs
+    # before `pgadapter.AptInstall` calls `InstallPackages`.
+    client_vm.Install('postgres_client')
+    if client_vm.install_packages:
+      pgadapter.AptInstall(client_vm, version=_PGADAPTER_VERSION)
+      installed_packages = getattr(client_vm, '_installed_packages', None)
+      if installed_packages is not None:
+        installed_packages.add('pgadapter')
+    client_vm.RemoteCommand(
+        f'rm -f {_CLIENT_TRUSTSTORE_PATH} && keytool -importcert -alias'
+        f' spanner-omni-ca -file {_CLIENT_TLS_DIR}/ca-api.crt -keystore'
+        f' {_CLIENT_TRUSTSTORE_PATH} -storepass {_CLIENT_TRUSTSTORE_PASSWORD}'
+        ' -noprompt'
+    )
+    state.tools_installed = True
+
+  def ConfigureClientPodHosts(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Maps `<pod>.pod.<namespace>` hostnames to Pod IPs in `/etc/hosts`."""
+    if not self.pod_endpoints:
+      self.WaitForPodsReady()
+    host_lines = [_HOSTS_MARKER_BEGIN]
+    for pod_name, pod_ip in self.pod_endpoints:
+      pod_fqdn = f'{pod_name}.pod.{NAMESPACE}'
+      host_lines.append(f'{pod_ip} {pod_fqdn} {pod_fqdn}.svc.cluster.local')
+    host_lines.append(_HOSTS_MARKER_END)
+    hosts_block = '\n'.join(host_lines)
+    client_vm.RemoteCommand(
+        'tmp=$(mktemp) && trap \'rm -f "$tmp"\' EXIT && '
+        f'awk -v b={shlex.quote(_HOSTS_MARKER_BEGIN)} '
+        f'-v e={shlex.quote(_HOSTS_MARKER_END)} '
+        f'{shlex.quote(_HOSTS_STRIP_AWK_SCRIPT)} /etc/hosts > "$tmp" && '
+        f"printf '%s\\n' {shlex.quote(hosts_block)} >> \"$tmp\" && "
+        'sudo tee /etc/hosts < "$tmp" > /dev/null'
+    )
+    self._GetClientVmState(client_vm).hosts_configured = True
+
+  def _PushAdminPasswordFile(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Copies the admin password to an owner-only file on the client VM."""
+    state = self._GetClientVmState(client_vm)
+    if state.password_pushed:
+      return
+    password = self._GetAdminPassword()
+    # `db_util.GenerateRandomDbPassword()` returns only ASCII alphanumerics and
+    # `-`. Guard against `;` / `"` / newlines in case a Secret was populated
+    # externally, since PGAdapter splits `-r` JDBC properties on `;`.
+    if any(ch in password for ch in ';"\r\n'):
+      raise errors.Resource.CreationError(
+          'Spanner Omni admin password contains characters unsupported in'
+          ' PGAdapter JDBC properties.'
+      )
+    client_vm.RemoteCommand(
+        f'mkdir -p {_CLIENT_TLS_DIR} && '
+        f'install -m 600 /dev/null {_CLIENT_ADMIN_PASSWORD_FILE}'
+    )
+    with _PrivateTempFile(
+        _LOCAL_ADMIN_PASSWORD_FILENAME, password
+    ) as password_path:
+      client_vm.PushFile(password_path, _CLIENT_ADMIN_PASSWORD_FILE)
+    state.password_pushed = True
+
+  def StopPgAdapter(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Stops any PGAdapter process running on `client_vm`."""
+    pgadapter.Stop(client_vm, port=PGADAPTER_PORT)
+
+  def StartPgAdapter(
+      self,
+      client_vm: virtual_machine.BaseVirtualMachine,
+      database_name: str,
+      sessions: int = 0,
+  ) -> None:
+    """(Re)starts PGAdapter with `type=omni` on `client_vm` and verifies it."""
+    if not self._GetClientVmState(client_vm).hosts_configured:
+      self.ConfigureClientPodHosts(client_vm)
+    self._PushAdminPasswordFile(client_vm)
+
+    first_pod_host = (
+        f'{self.first_pod_name}.pod.{NAMESPACE}:{_SPANNER_GRPC_PORT}'
+    )
+    # Safe inside PGAdapter's double-quoted `-r` argument: bash does not
+    # re-parse quotes from `$(cat ...)`, `GenerateRandomDbPassword()` emits only
+    # ASCII alphanumerics and `-`, and `_PushAdminPasswordFile()` rejects `;`,
+    # `"`, and newlines.
+    jdbc_parts = [
+        f'type=omni;username={_ADMIN_USERNAME};'
+        f'password=$(cat {_CLIENT_ADMIN_PASSWORD_FILE})'
+    ]
+    if sessions > 0:
+      jdbc_parts.append(f'minSessions={sessions}')
+      jdbc_parts.append(f'maxSessions={max(sessions, _PGADAPTER_MAX_SESSIONS)}')
+    jvm_args = (
+        f'{_PGADAPTER_JVM_ARGS.value.strip()} '
+        f'-Djavax.net.ssl.trustStore={_CLIENT_TRUSTSTORE_PATH} '
+        f'-Djavax.net.ssl.trustStorePassword={_CLIENT_TRUSTSTORE_PASSWORD}'
+    ).strip()
+    pgadapter.Start(
+        client_vm,
+        database_name=database_name,
+        endpoint=first_pod_host,
+        jdbc_props=';'.join(jdbc_parts),
+        username=_ADMIN_USERNAME,
+        jvm_args=jvm_args,
+        port=PGADAPTER_PORT,
+    )
 
 
 def GetSpannerOmniClusterClass(
