@@ -9,9 +9,9 @@ import json
 import logging
 import os
 from typing import Any
-import uuid
 
 from absl import flags
+from perfkitbenchmarker import db_util
 from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
@@ -162,6 +162,7 @@ class ClickhouseClientInterface(edw_service.EdwClientInterface):
 
 
 _NAMESPACE = 'clickhouse'
+_CLICKHOUSE_VERSION = '26.8'
 _CLICKHOUSE_PYTHON_CLIENT_FILE = 'ch_python_driver.py'
 _CLICKHOUSE_PYTHON_CLIENT_DIR = 'edw/clickhouse/clients/python'
 _KEEPER_CHART = 'container/clickhouse/keeper-cluster.yaml.j2'
@@ -192,7 +193,7 @@ class Clickhouse(edw_service.EdwService):
     )
     self.address = '127.0.0.1'
     self.user = 'external'
-    self.password = str(uuid.uuid4())[-8:]
+    self.password = db_util.GenerateRandomDbPassword()
     self.port: int = 9000
     self.http_port: int = 8123
     self.client_interface: ClickhouseClientInterface = (
@@ -287,7 +288,9 @@ class Clickhouse(edw_service.EdwService):
     )
 
     # 3. Deploy ClickHouse Keeper
-    kubernetes_commands.ApplyManifest(_KEEPER_CHART)
+    kubernetes_commands.ApplyManifest(
+        _KEEPER_CHART, version=_CLICKHOUSE_VERSION
+    )
 
     # 4. Deploy the actual ClickHouse cluster
     password_sha256_hex = hashlib.sha256(
@@ -301,6 +304,7 @@ class Clickhouse(edw_service.EdwService):
         memory=self.memory,
         user=self.user,
         password_sha256_hex=password_sha256_hex,
+        version=_CLICKHOUSE_VERSION,
     )
 
   def _GetClickhouseReplicaPrefix(self) -> str:
@@ -437,6 +441,7 @@ class Clickhouse(edw_service.EdwService):
     metadata = super().GetMetadata()
     metadata.update(self.client_interface.GetMetadata())
     metadata.update({
+        'clickhouse_version': _CLICKHOUSE_VERSION,
         'clickhouse_memory': self.memory,
         'clickhouse_cpu': self.cpu,
         'clickhouse_num_shards': self.num_shards,

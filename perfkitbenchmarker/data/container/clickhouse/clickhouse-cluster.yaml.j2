@@ -6,17 +6,23 @@ metadata:
 spec:
   configuration:
     files:
+      config.d/distributed_ddl.xml: |
+        <clickhouse>
+          <distributed_ddl_use_initial_user_and_roles>1</distributed_ddl_use_initial_user_and_roles>
+        </clickhouse>
       users.d/{{ user }}.xml: |
         <clickhouse>
           <profiles>
-            <default>
-              <allow_experimental_json_type>1</allow_experimental_json_type>
-            </default>
+            <{{ user }}>
+              <profile>default</profile>
+              <s3_allow_server_credentials_in_user_queries>1</s3_allow_server_credentials_in_user_queries>
+              <distributed_ddl_entry_format_version>8</distributed_ddl_entry_format_version>
+            </{{ user }}>
           </profiles>
           <users>
             <{{ user }} replace="1">
               <password_sha256_hex>{{ password_sha256_hex }}</password_sha256_hex>
-              <profile>default</profile>
+              <profile>{{ user }}</profile>
               <networks>
                 <ip>0.0.0.0/0</ip>
                 <ip>::/0</ip>
@@ -42,7 +48,7 @@ spec:
         spec:
           containers:
             - name: clickhouse
-              image: clickhouse/clickhouse-server:24.10
+              image: clickhouse/clickhouse-server:{{ version }}
               resources:
                 limits:
                   memory: {{ memory }}G

@@ -36,6 +36,7 @@ class ClickhouseTest(pkb_common_test_case.PkbCommonTestCase):
     self.assertEqual(db.name, 'pkb-123')
     self.assertEqual(db.port, 9000)
     self.assertEqual(db._GetClickhouseReplicaPrefix(), 'chi-pkb-123-pkb-123')
+    self.assertGreaterEqual(len(db.password), 13)
 
   def testCreate(self):
     mock_tf = mock.MagicMock()
@@ -59,9 +60,29 @@ class ClickhouseTest(pkb_common_test_case.PkbCommonTestCase):
     keeper_yaml = mock_tf.write.call_args_list[0].args[0]
     cluster_yaml = mock_tf.write.call_args_list[1].args[0]
     self.assertIn('ClickHouseKeeperInstallation', keeper_yaml)
+    self.assertIn('clickhouse/clickhouse-keeper:26.8', keeper_yaml)
     self.assertIn('ClickHouseInstallation', cluster_yaml)
+    self.assertIn('clickhouse/clickhouse-server:26.8', cluster_yaml)
+    self.assertNotIn('allow_experimental_json_type', cluster_yaml)
+    self.assertNotIn('<default>', cluster_yaml)
+    self.assertIn(
+        '            <external>\n'
+        '              <profile>default</profile>\n'
+        '              <s3_allow_server_credentials_in_user_queries>1'
+        '</s3_allow_server_credentials_in_user_queries>\n'
+        '              <distributed_ddl_entry_format_version>8'
+        '</distributed_ddl_entry_format_version>\n'
+        '            </external>',
+        cluster_yaml,
+    )
+    self.assertIn(
+        '<distributed_ddl_use_initial_user_and_roles>1'
+        '</distributed_ddl_use_initial_user_and_roles>',
+        cluster_yaml,
+    )
     self.assertIn('<external replace="1">', cluster_yaml)
     self.assertIn('<password_sha256_hex>', cluster_yaml)
+    self.assertIn('<profile>external</profile>', cluster_yaml)
 
   def testCpuAndReplicasInferred(self):
     self.enter_context(
@@ -101,6 +122,7 @@ class ClickhouseTest(pkb_common_test_case.PkbCommonTestCase):
     db = clickhouse.Clickhouse(EDW_SERVICE_SPEC)
     metadata = db.GetMetadata()
     self.assertIn('clickhouse_memory', metadata)
+    self.assertEqual(metadata['clickhouse_version'], '26.8')
 
   def testRunClientCommand(self):
     client = clickhouse.ClickhouseClientInterface()
@@ -177,7 +199,7 @@ class ClickhouseTest(pkb_common_test_case.PkbCommonTestCase):
   def testIsReadyTrue(self):
     db = clickhouse.Clickhouse(EDW_SERVICE_SPEC)
     mock_cmd = self.MockIssueCommand({
-        'curl': [('24.10.1.1', '', 0)],
+        'curl': [('26.8.1.1', '', 0)],
     })
     self.assertTrue(db._IsReady())
     self.assertTrue(mock_cmd.func_to_mock.called)
