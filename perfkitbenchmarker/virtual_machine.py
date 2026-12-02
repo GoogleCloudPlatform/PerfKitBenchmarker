@@ -406,6 +406,11 @@ class BaseVirtualMachine(os_mixin.BaseOsMixin, resource.BaseResource):
     self.num_vms_per_host = None
 
     self.network = None
+    self.secondary_mac_addr: str | None = None
+    self.tertiary_mac_addr: str | None = None
+    self.secondary_nic_bus_info: str | None = None
+    self.tertiary_nic_bus_info: str | None = None
+    self.secondary_nic_driver: str | None = None
     self.firewall = None
     self.tcp_congestion_control = None
     self.numa_node_count = None

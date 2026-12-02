@@ -1,0 +1,140 @@
+diff -u -r dpdk/drivers/net/mana/tx.c dpdk-patch/drivers/net/mana/tx.c
+--- dpdk/drivers/net/mana/tx.c	2026-11-23 16:12:48.485821750 +0000
++++ dpdk-patch/drivers/net/mana/tx.c	2026-11-23 16:12:48.569226677 +0000
+@@ -242,7 +242,7 @@
+ 	for (uint16_t pkt_idx = 0; pkt_idx < nb_pkts; pkt_idx++) {
+ 		struct rte_mbuf *m_pkt = tx_pkts[pkt_idx];
+ 		struct rte_mbuf *m_seg = m_pkt;
+-		struct transmit_oob_v2 tx_oob;
++		struct transmit_oob_v2 tx_oob = {0};
+ 		struct one_sgl sgl;
+ 		uint16_t seg_idx;
+ 
+@@ -351,6 +351,8 @@
+ 			}
+ 
+ 			tx_oob.short_oob.tx_compute_UDP_checksum = 1;
++			tx_oob.short_oob.tx_transport_header_offset =
++				m_pkt->l2_len + m_pkt->l3_len;
+ 		} else {
+ 			tx_oob.short_oob.tx_compute_UDP_checksum = 0;
+ 		}
+diff -u -r dpdk/drivers/net/netvsc/hn_ethdev.c dpdk-patch/drivers/net/netvsc/hn_ethdev.c
+--- dpdk/drivers/net/netvsc/hn_ethdev.c	2026-11-23 16:12:48.482272792 +0000
++++ dpdk-patch/drivers/net/netvsc/hn_ethdev.c	2026-11-23 16:12:48.576411296 +0000
+@@ -1071,7 +1071,7 @@
+ 		memset(&rxq->stats, 0, sizeof(struct hn_stats));
+ 	}
+ 
+-	return 0;
++	return hn_vf_stats_reset(dev);
+ }
+ 
+ static int
+@@ -1522,6 +1522,19 @@
+ };
+ 
+ static int
++hn_eth_new_event_callback(uint16_t port_id,
++			  enum rte_eth_event_type event __rte_unused,
++			  void *cb_arg, void *out __rte_unused)
++{
++	struct rte_eth_dev *eth_dev = cb_arg;
++	struct hn_data *hv = eth_dev->data->dev_private;
++
++	if (port_id != eth_dev->data->port_id)
++		hn_vf_add(eth_dev, hv);
++	return 0;
++}
++
++static int
+ eth_hn_dev_init(struct rte_eth_dev *eth_dev)
+ {
+ 	struct hn_data *hv = eth_dev->data->dev_private;
+@@ -1647,6 +1660,9 @@
+ 	}
+ 	rte_rwlock_write_unlock(&hv->vf_lock);
+ 
++	rte_eth_dev_callback_register(RTE_ETH_ALL, RTE_ETH_EVENT_NEW,
++				      hn_eth_new_event_callback, eth_dev);
++
+ 	return 0;
+ 
+ failed:
+@@ -1671,6 +1687,8 @@
+ 	if (rte_eal_process_type() != RTE_PROC_PRIMARY)
+ 		return 0;
+ 
++	rte_eth_dev_callback_unregister(RTE_ETH_ALL, RTE_ETH_EVENT_NEW,
++					hn_eth_new_event_callback, eth_dev);
+ 	ret_stop = hn_dev_stop(eth_dev);
+ 	hn_dev_close(eth_dev);
+ 
+diff -u -r dpdk/drivers/net/netvsc/hn_rndis.c dpdk-patch/drivers/net/netvsc/hn_rndis.c
+--- dpdk/drivers/net/netvsc/hn_rndis.c	2026-11-23 16:12:48.479993041 +0000
++++ dpdk-patch/drivers/net/netvsc/hn_rndis.c	2026-11-23 16:12:48.566823597 +0000
+@@ -901,6 +901,11 @@
+ 	struct ndis_offload hwcaps;
+ 	int error;
+ 
++	if (hv->offload_capa_cached) {
++		dev_info->rx_offload_capa = hv->rx_offload_capa;
++		dev_info->tx_offload_capa = hv->tx_offload_capa;
++		return 0;
++	}
+ 	memset(&hwcaps, 0, sizeof(hwcaps));
+ 
+ 	error = hn_rndis_query_hwcaps(hv, &hwcaps);
+@@ -945,6 +950,9 @@
+ 	    (hwcaps.ndis_csum.ndis_ip6_rxcsum & NDIS_RXCSUM_CAP_UDP6))
+ 		dev_info->rx_offload_capa |= RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
+ 
++	hv->rx_offload_capa = dev_info->rx_offload_capa;
++	hv->tx_offload_capa = dev_info->tx_offload_capa;
++	hv->offload_capa_cached = true;
+ 	return 0;
+ }
+ 
+diff -u -r dpdk/drivers/net/netvsc/hn_var.h dpdk-patch/drivers/net/netvsc/hn_var.h
+--- dpdk/drivers/net/netvsc/hn_var.h	2026-11-23 16:12:48.476174255 +0000
++++ dpdk-patch/drivers/net/netvsc/hn_var.h	2026-11-23 16:12:48.564107821 +0000
+@@ -150,6 +150,9 @@
+ 	uint16_t	max_queues;		/* Max available queues */
+ 	uint16_t	num_queues;
+ 	uint64_t	rss_offloads;
++	bool		offload_capa_cached;
++	uint64_t	rx_offload_capa;
++	uint64_t	tx_offload_capa;
+ 
+ 	rte_spinlock_t	chim_lock;
+ 	struct rte_mem_resource chim_res;	/* UIO resource for Tx */
+diff -u -r dpdk/lib/eal/common/eal_common_bus.c dpdk-patch/lib/eal/common/eal_common_bus.c
+--- dpdk/lib/eal/common/eal_common_bus.c	2026-11-23 16:12:48.465122965 +0000
++++ dpdk-patch/lib/eal/common/eal_common_bus.c	2026-11-23 16:12:48.561242226 +0000
+@@ -37,7 +37,10 @@
+ 	/* Buses supporting driver plug also require unplug. */
+ 	RTE_VERIFY(!bus->plug || bus->unplug);
+ 
+-	TAILQ_INSERT_TAIL(&rte_bus_list, bus, next);
++	if (!strcmp(rte_bus_name(bus), "vmbus"))
++		TAILQ_INSERT_HEAD(&rte_bus_list, bus, next);
++	else
++		TAILQ_INSERT_TAIL(&rte_bus_list, bus, next);
+ 	EAL_LOG(DEBUG, "Registered [%s] bus.", rte_bus_name(bus));
+ }
+ 
+diff -u -r dpdk/lib/ethdev/ethdev_driver.c dpdk-patch/lib/ethdev/ethdev_driver.c
+--- dpdk/lib/ethdev/ethdev_driver.c	2026-11-23 16:12:48.470271324 +0000
++++ dpdk-patch/lib/ethdev/ethdev_driver.c	2026-11-23 16:12:48.562282576 +0000
+@@ -242,9 +242,9 @@
+ 	if (rte_eal_process_type() == RTE_PROC_SECONDARY)
+ 		eth_dev_fp_ops_setup(rte_eth_fp_ops + dev->data->port_id, dev);
+ 
+-	rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_NEW, NULL);
+-
+ 	dev->state = RTE_ETH_DEV_ATTACHED;
++
++	rte_eth_dev_callback_process(dev, RTE_ETH_EVENT_NEW, NULL);
+ }
+ 
+ RTE_EXPORT_INTERNAL_SYMBOL(rte_eth_dev_release_port)

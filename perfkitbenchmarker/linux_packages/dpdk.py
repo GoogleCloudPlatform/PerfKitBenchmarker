@@ -27,6 +27,7 @@ _DPDK_INSTALL_PLATFORM = flags.DEFINE_string(
 
 DPDK_GIT_REPO = 'https://github.com/DPDK/dpdk.git'
 DPDK_GIT_REPO_TAG = 'v26.03'
+DPDK_AZURE_PATCH = 'dpdk/dpdk_azure.patch'
 
 
 def _Install(vm):
@@ -34,6 +35,9 @@ def _Install(vm):
   vm.Install('pip')
   vm.RobustRemoteCommand(f'git clone {DPDK_GIT_REPO}')
   vm.RobustRemoteCommand(f'cd dpdk && git checkout {DPDK_GIT_REPO_TAG}')
+  if vm.CLOUD == 'Azure':
+    vm.PushDataFile('dpdk_azure.patch', DPDK_AZURE_PATCH)
+    vm.RemoteCommand('cd dpdk && patch -l -p1 < dpdk_azure.patch')
 
   # Installs DPDK.
   vm.RobustRemoteCommand(
@@ -45,7 +49,8 @@ def _Install(vm):
       'cd dpdk && yes | sudo env PATH=$PATH:/usr/local/bin ninja install -C'
       ' build && sudo ldconfig'
   )
-  _InsertVFIO(vm)
+  if vm.CLOUD != 'Azure':
+    _InsertVFIO(vm)
   _AllocateHugePages(vm)
   _BindNICToDPDKDriver(vm)
   vm.has_dpdk = True
@@ -57,6 +62,8 @@ def AptInstall(vm):
       'build-essential ninja-build meson git pciutils pkg-config'
       ' python3-pyelftools libnuma-dev'
   )
+  if vm.CLOUD == 'Azure':
+    vm.InstallPackages('driverctl ibverbs-providers libibverbs-dev')
   _Install(vm)
 
 
@@ -97,13 +104,16 @@ def _AllocateHugePages(vm):
         ' /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages'
     )
   else:
+    # Azure multi-NUMA shapes (e.g. 6-NUMA Standard_E372is_v7) need >=2GB per
+    # NUMA node for multi-queue Pktgen mempools on socket 0.
+    min_1g_pages = 2 if vm.CLOUD == 'Azure' else 1
     for numa_node_num in range(vm.numa_node_count):
       vm.RemoteCommand(
           f'echo {int(2048/vm.numa_node_count)} | sudo tee'
           f' /sys/devices/system/node/node{numa_node_num}/hugepages/hugepages-2048kB/nr_hugepages'
       )
       vm.RemoteCommand(
-          f'echo {max(1, int(4/vm.numa_node_count))} | sudo tee'
+          f'echo {max(min_1g_pages, int(4/vm.numa_node_count))} | sudo tee'
           f' /sys/devices/system/node/node{numa_node_num}/hugepages/hugepages-1048576kB/nr_hugepages'
       )
 
@@ -125,10 +135,11 @@ def _BindNICToDPDKDriver(vm):
 
   # Get second non-primary NIC if it exists
   tertiary_nic = None
-  nic_match_2 = re.search('4: ([a-zA-Z0-9]+):', stdout)
-  if nic_match_2:
-    logging.info('Found tertiary NIC.')
-    tertiary_nic = nic_match_2.group(1)
+  if vm.CLOUD != 'Azure':
+    nic_match_2 = re.search('4: ([a-zA-Z0-9]+):', stdout)
+    if nic_match_2:
+      logging.info('Found tertiary NIC.')
+      tertiary_nic = nic_match_2.group(1)
 
   # Get non-primary MAC Addresses
   mac_matches = re.findall(r'link/ether ([a-z0-9:]*)', stdout)
@@ -137,17 +148,25 @@ def _BindNICToDPDKDriver(vm):
 
   vm.secondary_mac_addr = mac_matches[1]
   vm.tertiary_mac_addr = None
-  if len(mac_matches) > 2:
+  if tertiary_nic and len(mac_matches) > 2:
     logging.info('Found tertiary MAC address.')
     vm.tertiary_mac_addr = mac_matches[2]
 
+  # On Azure Accelerated Networking, query PCI/driver info on eth1's VF.
+  vf_match = re.search(
+      rf'\d+: ([^:\s]+): [^\n]*\bmaster {secondary_nic}\b', stdout
+  )
+  pci_nic = vf_match.group(1) if vf_match else secondary_nic
+
   # Find bus info for secondary nic
-  stdout, _ = vm.RemoteCommand(f'sudo ethtool -i {secondary_nic}')
-  bus_match = re.search(r'bus-info: (0000:[0-9a-z]+:[0-9a-z]+\.0)', stdout)
+  stdout, _ = vm.RemoteCommand(f'sudo ethtool -i {pci_nic}')
+  drv_match = re.search(r'driver:\s*(\S+)', stdout)
+  vm.secondary_nic_driver = drv_match.group(1) if drv_match else None
+  bus_match = re.search(r'bus-info: ([\da-z]+:[\da-z]+:[\da-z]+\.\d+)', stdout)
   if not bus_match:
     raise errors.VirtualMachine.VmStateError('No bus info for secondary NIC.')
   vm.secondary_nic_bus_info = bus_match.group(1)
-  vm.RemoteCommand(f'sudo ip link set {secondary_nic} down')
+  vm.RemoteCommand(f'sudo ip link set {pci_nic} down')
   nic_bus_infos = vm.secondary_nic_bus_info
 
   # Find bus info for tertiary nic
@@ -160,6 +179,20 @@ def _BindNICToDPDKDriver(vm):
     vm.tertiary_nic_bus_info = bus_match.group(1)
     vm.RemoteCommand(f'sudo ip link set {tertiary_nic} down')
     nic_bus_infos += f' {vm.tertiary_nic_bus_info}'
+
+  if vm.CLOUD == 'Azure':
+    # https://doc.dpdk.org/guides/nics/netvsc.html
+    vm.RemoteCommand(f'sudo ip link set {secondary_nic} down')
+    vm.RemoteCommand('sudo modprobe -a ib_uverbs mana_ib mlx5_ib || true')
+    vm.RemoteCommand('sudo modprobe uio_hv_generic')
+    dev_uuid, _ = vm.RemoteCommand(
+        f'basename $(readlink /sys/class/net/{secondary_nic}/device)'
+    )
+    vm.RemoteCommand(
+        f'sudo driverctl -b vmbus set-override {dev_uuid.strip()}'
+        ' uio_hv_generic'
+    )
+    return
 
   # Bind devices to VFIO kernel module
   vm.RobustRemoteCommand(

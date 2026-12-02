@@ -21,10 +21,12 @@ https://pktgen-dpdk.readthedocs.io/en/latest/getting_started.html
 https://toonk.io/building-a-high-performance-linux-based-traffic-generator-with-dpdk/index.html
 """
 
+from collections.abc import Mapping
 import copy
 import dataclasses
 import logging
-from typing import Any, Mapping
+import re
+from typing import Any
 
 from absl import flags
 from perfkitbenchmarker import background_tasks
@@ -74,6 +76,7 @@ dpdk_pktgen:
     gce_network_type: custom
     ip_addresses: INTERNAL
     aws_disable_non_primary_nic_source_dest_check: true
+    azure_accelerated_networking: true
 """
 
 FLAGS = flags.FLAGS
@@ -163,6 +166,7 @@ _PPS_BINARY_SEARCH_THRESHOLD = 0.01
 _STDOUT_LOG_FILE = 'pktgen_stdout.log'
 _PKTGEN_FILE = 'pktgen.pkt'
 _PKTGEN_2NIC_FILE = 'pktgen_2nics.pkt'
+_AZURE_MANA_DRIVER = 'mana'
 
 
 def _PerPortPps(total_pkts: int, duration: int, num_ports: int) -> int:
@@ -211,6 +215,25 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
       lambda vm: vm.Install('dpdk_pktgen'),
       [sender_vm, receiver_vm],
   )
+  if (
+      sender_vm.CLOUD == 'Azure'  # pyrefly: ignore[missing-argument]
+      and sender_vm.secondary_nic_driver == _AZURE_MANA_DRIVER
+  ):
+    for lcores in _DPDK_PKTGEN_TX_RX_LCORES_LIST.value:
+      for spec in re.split('[;#]', lcores):
+        queues = [
+            len(linux_virtual_machine.ParseRangeList(part.replace('/', ',')))
+            for part in spec.strip().strip('[]').split(':')
+        ]
+        if (
+            len(queues) != 2
+            or queues[0] <= 0
+            or queues[0] != queues[1]
+            or (queues[0] & (queues[0] - 1)) != 0
+        ):
+          raise errors.Config.InvalidValue(
+              f'MANA requires equal power-of-2 RX/TX queues, got {spec!r}.'
+          )
   if vm_util.ShouldRunOnExternalIpAddress():
     sender_vm_ips = sender_vm.GetExternalIPs()
     receiver_vm_ips = receiver_vm.GetExternalIPs()
@@ -220,16 +243,16 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
 
   # If tertiary NIC is present, run DPDK Pktgen on 2 compatible NICs.
   if (
-      sender_vm.tertiary_mac_addr  # pyrefly: ignore[missing-attribute]
-      and receiver_vm.tertiary_mac_addr  # pyrefly: ignore[missing-attribute]
+      sender_vm.tertiary_mac_addr
+      and receiver_vm.tertiary_mac_addr
       and min(len(sender_vm_ips), len(receiver_vm_ips)) > 2
   ):
     pktgen_file = _PKTGEN_2NIC_FILE
     sender_ips = sender_vm_ips[1:3]
     receiver_ips = receiver_vm_ips[1:3]
-    sender_macs = [sender_vm.secondary_mac_addr, sender_vm.tertiary_mac_addr]  # pyrefly: ignore[missing-attribute]
+    sender_macs = [sender_vm.secondary_mac_addr, sender_vm.tertiary_mac_addr]
     receiver_macs = [
-        receiver_vm.secondary_mac_addr,  # pyrefly: ignore[missing-attribute]
+        receiver_vm.secondary_mac_addr,
         receiver_vm.tertiary_mac_addr,
     ]
     # TODO: b/486014352 - Remove this hacky solution with a long-term solution.
@@ -256,9 +279,9 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   else:
     pktgen_file = _PKTGEN_FILE
     sender_ips = [sender_vm_ips[1]]
-    sender_macs = [sender_vm.secondary_mac_addr]  # pyrefly: ignore[missing-attribute]
+    sender_macs = [sender_vm.secondary_mac_addr]
     receiver_ips = [receiver_vm_ips[1]]
-    receiver_macs = [receiver_vm.secondary_mac_addr]  # pyrefly: ignore[missing-attribute]
+    receiver_macs = [receiver_vm.secondary_mac_addr]
   background_tasks.RunThreaded(
       lambda vm: PrepareVM(
           vm,
@@ -423,14 +446,23 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
       ),
   }
   pktgen_env_var = ''
-  # Incorrect llq_policy default:
-  # https://github.com/amzn/amzn-drivers/issues/331
-  aws_eal_arg = ''
-  if sender_vm.CLOUD == 'AWS':  # pyrefly: ignore[missing-argument]
+  cloud = sender_vm.CLOUD  # pyrefly: ignore[missing-argument]
+  if cloud == 'AWS':
     pktgen_env_var = ' LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib64'
-    aws_eal_arg = f' -a "{receiver_vm.secondary_nic_bus_info},llq_policy=1"'  # pyrefly: ignore[missing-attribute]
-    if receiver_vm.tertiary_nic_bus_info:  # pyrefly: ignore[missing-attribute]
-      aws_eal_arg += f' -a "{receiver_vm.tertiary_nic_bus_info},llq_policy=1"'
+  eal_args = ['', '']
+  for i, vm in enumerate((sender_vm, receiver_vm)):
+    if cloud == 'AWS':
+      # Incorrect llq_policy default:
+      # https://github.com/amzn/amzn-drivers/issues/331
+      eal_args[i] = f' -a "{vm.secondary_nic_bus_info},llq_policy=1"'
+      if vm.tertiary_nic_bus_info:
+        eal_args[i] += f' -a "{vm.tertiary_nic_bus_info},llq_policy=1"'
+    elif cloud == 'Azure':
+      dev = f'{vm.secondary_nic_bus_info}'
+      if vm.secondary_nic_driver == _AZURE_MANA_DRIVER:
+        dev += f',mac={vm.secondary_mac_addr}'
+      eal_args[i] = f" -a '{dev}' --vdev='net_vdev_netvsc0,ignore=1'"
+  eal_tx_args, eal_rx_args = eal_args
 
   def RunPktgen(
       tx_cmd: str, rx_cmd: str
@@ -476,7 +508,7 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
     total_sender_rx_pkts, _ = sender_vm.RemoteCommand(stdout_rx_parser)
     total_receiver_rx_pkts, _ = receiver_vm.RemoteCommand(stdout_rx_parser)
 
-    if receiver_vm.tertiary_nic_bus_info:  # pyrefly: ignore[missing-attribute]
+    if receiver_vm.tertiary_nic_bus_info:
       stdout_rx_parser_2 = stdout_rx_parser.replace('7;22H', '7;46H')
       stdout_tx_parser_2 = stdout_tx_parser.replace('8;22H', '8;46H')
       total_sender_rx_pkts_2, _ = sender_vm.RemoteCommand(stdout_rx_parser_2)
@@ -660,20 +692,20 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
       tx_cmd = (
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
           f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l 0-{num_lcores-1}'
-          f' -n {num_memory_channels}{aws_eal_arg} --'
+          f' -n {num_memory_channels}{eal_tx_args} --'
           f' --txd={_DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{tx_cores_arg}'
           ' -f pktgen.pkt'
-          f' > {_STDOUT_LOG_FILE}'
+          f' > {_STDOUT_LOG_FILE} 2>&1'
       )
       rx_cmd = (
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
           f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l 0-{num_lcores-1}'
-          f' -n {num_memory_channels}{aws_eal_arg} --'
+          f' -n {num_memory_channels}{eal_rx_args} --'
           f' --txd={_DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{rx_cores_arg}'
           ' -f pktgen.pkt'
-          f' > {_STDOUT_LOG_FILE}'
+          f' > {_STDOUT_LOG_FILE} 2>&1'
       )
       # Find the max rate for this specific core configuration
       stats = _FindMaxRateFromConfig(
