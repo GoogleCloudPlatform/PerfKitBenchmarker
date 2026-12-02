@@ -19,6 +19,7 @@ Use 'gcloud compute disk-types list' to determine valid disk types.
 
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -213,7 +214,42 @@ FIXED_SSD_MACHINE_TYPES = {
     'c4d-highmem-384-lssd': 32,
 }
 
-NVME_PD_MACHINE_FAMILIES = ['m3']
+# GCE machine series that use SCSI for Persistent Disks by default.
+# Machine series not in this list (including T2A, G2, and all 3rd+ generation
+# series) are inferred to use NVMe.
+# Source of truth: https://docs.cloud.google.com/compute/docs/machine-resource
+SCSI_PD_MACHINE_FAMILIES = frozenset({
+    'a2',
+    'c2',
+    'c2d',
+    'custom',
+    'e2',
+    'f1',
+    'g1',
+    'm1',
+    'm2',
+    'n1',
+    'n2',
+    'n2d',
+    't2d',
+})
+
+_VALID_DEVICE_NAME_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$')
+
+
+def ValidateDeviceName(
+    device_name: str | None, field_name: str = 'device_name'
+) -> None:
+  """Validates a custom GCE disk device name against a strict allowlist."""
+  if device_name is None:
+    return
+  if not isinstance(device_name, str) or not _VALID_DEVICE_NAME_RE.fullmatch(
+      device_name
+  ):
+    raise errors.Config.InvalidValue(
+        f'Invalid {field_name} {device_name!r}: must match '
+        f'{_VALID_DEVICE_NAME_RE.pattern}.'
+    )
 
 
 class GceServiceUnavailableError(Exception):
@@ -222,17 +258,15 @@ class GceServiceUnavailableError(Exception):
 
 def PdDriveIsNvme(vm):
   """Check if the machine uses NVMe for PD."""
-  machine_type = vm.machine_type
-  family = machine_type.split('-')[0].lower()
-  if family in NVME_PD_MACHINE_FAMILIES:
-    return True
-  # In other cases, only a sub-category of a family uses nvme,
-  # such as confidential VMs on Milan.
-  # this is not robust, but can get refactored when
-  # there is more clarity on what groups of VMs are NVMe.
+  # Confidential VMs use NVMe for PD even on SCSI-default families (e.g. N2D).
   if gcp_flags.GCE_CONFIDENTIAL_COMPUTE.value:
     return True
-  return False
+  machine_type = vm.machine_type
+  if not machine_type:
+    # Custom N1 VMs set machine_type=None and use SCSI by default.
+    return False
+  family = machine_type.split('-')[0].lower()
+  return family not in SCSI_PD_MACHINE_FAMILIES
 
 
 # Add labels fails sometimes with a timeout - consider moving to Create().
@@ -265,6 +299,8 @@ class GceDiskSpec(disk.BaseDiskSpec):
   num_local_ssds: int
   create_with_vm: bool
   replica_zones: list[str]
+  device_name: str | None
+  physical_block_size: int | None
 
   CLOUD = provider_info.GCP
 
@@ -334,6 +370,14 @@ class GceDiskSpec(disk.BaseDiskSpec):
                 'item_decoder': option_decoders.StringDecoder(),
                 'default': None,
             },
+        ),
+        'device_name': (
+            option_decoders.StringDecoder,
+            {'default': None, 'none_ok': True},
+        ),
+        'physical_block_size': (
+            option_decoders.IntDecoder,
+            {'default': None, 'none_ok': True, 'min': 1},
         ),
     })
     return result
@@ -421,6 +465,7 @@ class GceDisk(disk.BaseDisk):
       image=None,
       image_project=None,
       replica_zones=None,
+      device_name=None,
   ):
     super().__init__(disk_spec)
     self.interface = disk_spec.interface
@@ -428,6 +473,14 @@ class GceDisk(disk.BaseDisk):
     self.image = image
     self.image_project = image_project
     self.name = name
+    custom_device_name = (
+        device_name
+        if device_name is not None
+        else getattr(disk_spec, 'device_name', None)
+    )
+    ValidateDeviceName(custom_device_name)
+    self.device_name = custom_device_name or name
+    self.physical_block_size = getattr(disk_spec, 'physical_block_size', None)
     self.zone = zone
     self.project = project
     self.replica_zones = replica_zones
@@ -454,6 +507,8 @@ class GceDisk(disk.BaseDisk):
       disk_metadata[disk.REPLICATION] = disk.REGION
       self.metadata['replica_zones'] = replica_zones
     self.metadata.update(DISK_METADATA[disk_spec.disk_type])
+    if self.physical_block_size:
+      self.metadata['physical_block_size'] = self.physical_block_size
 
   def _Create(self):
     """Creates the disk."""
@@ -477,6 +532,9 @@ class GceDisk(disk.BaseDisk):
 
     if self.mode:
       cmd.flags['access-mode'] = self.mode
+    if self.physical_block_size:
+      cmd.use_beta_gcloud = True
+      cmd.flags['physical-block-size'] = self.physical_block_size
     if self.spec.snapshot_name:
       cmd.flags['source-snapshot'] = self.spec.snapshot_name
     self.create_disk_start_time = time.time()
@@ -554,7 +612,7 @@ class GceDisk(disk.BaseDisk):
     cmd = util.GcloudCommand(
         self, 'compute', 'instances', 'attach-disk', self.attached_vm_name
     )
-    cmd.flags['device-name'] = self.name
+    cmd.flags['device-name'] = self.device_name
     cmd.flags['disk'] = self.name
 
     if self.replica_zones:
@@ -602,7 +660,7 @@ class GceDisk(disk.BaseDisk):
     name = self.name
     pd_args = [
         f'name={name}',
-        f'device-name={name}',
+        f'device-name={self.device_name}',
         f'size={self.spec.disk_size}',
         f'type={self.spec.disk_type}',
         'auto-delete=yes',
@@ -620,7 +678,7 @@ class GceDisk(disk.BaseDisk):
     cmd = util.GcloudCommand(
         self, 'compute', 'instances', 'detach-disk', self.attached_vm_name
     )
-    cmd.flags['device-name'] = self.name
+    cmd.flags['device-name'] = self.device_name
 
     if self.replica_zones:
       cmd.flags['disk-scope'] = REGIONAL_DISK_SCOPE
@@ -632,7 +690,7 @@ class GceDisk(disk.BaseDisk):
   # The path is not updated for Windows machines.
   def GetDevicePath(self):
     """Returns the path to the device inside the VM."""
-    return f'/dev/disk/by-id/google-{self.name}'
+    return f'/dev/disk/by-id/google-{self.device_name}'
 
   def IsNvme(self):
     return self.interface == NVME

@@ -66,12 +66,13 @@ class GCPCreateDiskStrategy(disk_strategies.CreateDiskStrategy):
   """Same as CreateDiskStrategy, but with GCP Disk spec."""
 
   disk_spec: gce_disk.GceDiskSpec
+  disk_specs: list[gce_disk.GceDiskSpec]
 
 
 class CreatePDDiskStrategy(GCPCreateDiskStrategy):
   """Contains logic to create persistence disk on GCE."""
 
-  def __init__(self, vm: Any, disk_spec: disk.BaseDiskSpec, disk_count: int):
+  def __init__(self, vm: Any, disk_spec: gce_disk.GceDiskSpec, disk_count: int):
     super().__init__(vm, disk_spec, disk_count)
     self.remote_disk_groups = []
     self.setup_disk_strategy = None
@@ -85,12 +86,21 @@ class CreatePDDiskStrategy(GCPCreateDiskStrategy):
             disk_spec.multi_writer_mode,
             i,
         )
+        custom_device_name = disk_spec.device_name
+        if custom_device_name:
+          if len(self.disk_specs) > 1 and disk_spec.num_striped_disks > 1:
+            custom_device_name = f'{custom_device_name}-{disk_spec_id}-{i}'
+          elif len(self.disk_specs) > 1:
+            custom_device_name = f'{custom_device_name}-{disk_spec_id}'
+          elif disk_spec.num_striped_disks > 1:
+            custom_device_name = f'{custom_device_name}-{i}'
         data_disk = gce_disk.GceDisk(
             disk_spec,
             name,
             vm.zone,
             vm.project,
-            replica_zones=disk_spec.replica_zones,  # pyrefly: ignore[missing-attribute]
+            replica_zones=disk_spec.replica_zones,
+            device_name=custom_device_name,
         )
         if gce_disk.PdDriveIsNvme(vm):
           data_disk.interface = gce_disk.NVME
@@ -102,8 +112,13 @@ class CreatePDDiskStrategy(GCPCreateDiskStrategy):
 
   def DiskCreatedOnVMCreation(self) -> bool:
     """Returns whether the disk is created on VM creation."""
-    if self.disk_spec.replica_zones or self.disk_spec.multi_writer_mode:
-      # GCE regional disks cannot use create-on-create.
+    if (
+        self.disk_spec.replica_zones
+        or self.disk_spec.multi_writer_mode
+        or self.disk_spec.physical_block_size
+    ):
+      # GCE regional disks and custom physical-block-size disks cannot use
+      # create-on-create.
       return False
     return self.disk_spec.create_with_vm
 

@@ -23,10 +23,12 @@ from unittest import mock
 from absl import flags
 from perfkitbenchmarker import context
 from perfkitbenchmarker import disk
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import os_types
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import gce_disk
+from perfkitbenchmarker.providers.gcp import gce_disk_strategies
 from perfkitbenchmarker.providers.gcp import gce_nfs_service
 from perfkitbenchmarker.providers.gcp import gce_virtual_machine
 from perfkitbenchmarker.providers.gcp import gce_windows_virtual_machine
@@ -379,6 +381,236 @@ class GCEPDDiskTest(GCEDiskTest):
           self.linux_vm.scratch_disks[0].GetDevicePath(),
           '/dev/disk/by-id/google-test_vm-data-0-0',
       )
+
+  def testCustomDeviceNameAndPhysicalBlockSize(self):
+    none_spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.PD_SSD,
+        disk_size=100,
+        device_name=None,
+        physical_block_size=None,
+    )
+    none_disk = gce_disk.GceDisk(
+        none_spec, 'test_vm-data-0-0', 'us-central1-a', 'test'
+    )
+    self.assertNotIn('physical_block_size', none_disk.metadata)
+
+    with self.assertRaises(errors.Config.InvalidValue):
+      gce_disk.GceDiskSpec(
+          _COMPONENT,
+          disk_type=gce_disk.PD_SSD,
+          disk_size=100,
+          physical_block_size=0,
+      )
+
+    for bad_name in (
+        '',
+        '-leading-dash',
+        'bad,flag=ro',
+        'bad=val',
+        'bad;cmd',
+        'a' * 64,
+    ):
+      with self.assertRaises(errors.Config.InvalidValue):
+        gce_disk.GceDisk(
+            none_spec,
+            'test_vm-data-0-0',
+            'us-central1-a',
+            'test',
+            device_name=bad_name,
+        )
+
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.HYPERDISK_BALANCED,
+        disk_size=250,
+        mount_point='/mnt/disks/mysql',
+        device_name='mysql-data',
+        physical_block_size=16384,
+        create_with_vm=False,
+    )
+    data_disk = gce_disk.GceDisk(
+        spec,
+        'test_vm-data-0-0',
+        'us-central1-a',
+        'test',
+    )
+    self.assertEqual(data_disk.device_name, 'mysql-data')
+    self.assertEqual(data_disk.physical_block_size, 16384)
+    self.assertEqual(data_disk.metadata['physical_block_size'], 16384)
+    self.assertEqual(
+        data_disk.GetDevicePath(),
+        '/dev/disk/by-id/google-mysql-data',
+    )
+    self.assertIn('device-name=mysql-data', data_disk.GetCreateFlags())
+
+    # Default create_with_vm=True with physical_block_size routes via _Create().
+    self.linux_vm.max_local_disks = None
+    default_create_spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.HYPERDISK_BALANCED,
+        disk_size=250,
+        mount_point='/mnt/disks/mysql',
+        device_name='mysql-data',
+        physical_block_size=16384,
+        create_with_vm=True,
+    )
+    default_strategy = gce_disk_strategies.GetCreateDiskStrategy(
+        self.linux_vm, default_create_spec, 1
+    )
+    self.assertFalse(default_strategy.DiskCreatedOnVMCreation())
+    self.assertEqual(default_strategy.GetCreationCommand(), {})
+
+    # Multiple disk_count (> 1) with custom device_name gets indexed per spec.
+    multi_disk_spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.PD_SSD,
+        disk_size=250,
+        mount_point='/mnt/disks/mysql',
+        device_name='mysql-data',
+    )
+    multi_strategy = gce_disk_strategies.GetCreateDiskStrategy(
+        self.linux_vm, multi_disk_spec, 2
+    )
+    self.assertEqual(
+        [g[0].device_name for g in multi_strategy.remote_disk_groups],
+        ['mysql-data-0', 'mysql-data-1'],
+    )
+
+    # Striped disks with custom device_name get indexed device names.
+    striped_spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.PD_SSD,
+        disk_size=250,
+        mount_point='/mnt/disks/mysql',
+        device_name='mysql-data',
+        num_striped_disks=2,
+    )
+    striped_strategy = gce_disk_strategies.GetCreateDiskStrategy(
+        self.linux_vm, striped_spec, 1
+    )
+    self.assertEqual(
+        [d.device_name for d in striped_strategy.remote_disk_groups[0]],
+        ['mysql-data-0', 'mysql-data-1'],
+    )
+
+    # Multiple disk_count AND striping get both disk_spec_id and stripe index.
+    multi_striped_strategy = gce_disk_strategies.GetCreateDiskStrategy(
+        self.linux_vm, striped_spec, 2
+    )
+    self.assertEqual(
+        [
+            [d.device_name for d in group]
+            for group in multi_striped_strategy.remote_disk_groups
+        ],
+        [
+            ['mysql-data-0-0', 'mysql-data-0-1'],
+            ['mysql-data-1-0', 'mysql-data-1-1'],
+        ],
+    )
+
+    fake_rets = [
+        ('stdout', 'stderr', 0),
+        ('', '', 0),
+        ('', '', 0),
+    ]
+    with PatchCriticalObjects(fake_rets) as issue_command:
+      data_disk._Create()
+      data_disk._Attach(self.linux_vm)
+      data_disk._Detach()
+      expected_commands = [
+          [
+              'gcloud',
+              'beta',
+              'compute',
+              'disks',
+              'create',
+              'test_vm-data-0-0',
+              '--physical-block-size',
+              '16384',
+              '--size',
+              '250',
+              '--type',
+              'hyperdisk-balanced',
+          ],
+          [
+              'gcloud',
+              'compute',
+              'instances',
+              'attach-disk',
+              'test_vm',
+              '--device-name',
+              'mysql-data',
+              '--disk',
+              'test_vm-data-0-0',
+          ],
+          [
+              'gcloud',
+              'compute',
+              'instances',
+              'detach-disk',
+              'test_vm',
+              '--device-name',
+              'mysql-data',
+          ],
+      ]
+      self.CompareCallArgs(expected_commands, issue_command.call_args_list)
+
+  def testRegionalHyperdiskBalancedHaAndNvmeMachineFamilies(self):
+    for scsi_machine_type in (
+        'n1-standard-4',
+        'n2-standard-8',
+        'n2d-standard-8',
+        'e2-medium',
+        't2d-standard-4',
+        'c2-standard-8',
+        'm2-ultramem-208',
+        'a2-highgpu-1g',
+        'f1-micro',
+        'custom-4-16384',
+        None,
+    ):
+      self.linux_vm.machine_type = scsi_machine_type
+      self.assertFalse(
+          gce_disk.PdDriveIsNvme(self.linux_vm),
+          f'Expected SCSI for {scsi_machine_type}',
+      )
+
+    for nvme_machine_type in (
+        't2a-standard-4',
+        'g2-standard-4',
+        'm3-ultramem-32',
+        'c4-highmem-32',
+        'n4-standard-8',
+        'z3-highmem-14-standardlssd',
+        # Unlisted/future series are inferred to use NVMe.
+        'c5-standard-8',
+    ):
+      self.linux_vm.machine_type = nvme_machine_type
+      self.assertTrue(
+          gce_disk.PdDriveIsNvme(self.linux_vm),
+          f'Expected NVMe for {nvme_machine_type}',
+      )
+
+    self.linux_vm.machine_type = 'c4-highmem-32'
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=gce_disk.HYPERDISK_BALANCED_HA,
+        disk_size=500,
+        mount_point='/mnt/disks/pgsql',
+        device_name='pgsql-data',
+        physical_block_size=4096,
+        replica_zones=['us-central1-a', 'us-central1-b'],
+    )
+    strategy = gce_disk_strategies.GetCreateDiskStrategy(self.linux_vm, spec, 1)
+    self.assertFalse(strategy.DiskCreatedOnVMCreation())
+    self.assertEqual(strategy.GetCreationCommand(), {})
+    data_disk = strategy.remote_disk_groups[0][0]
+    self.assertEqual(data_disk.interface, gce_disk.NVME)
+    self.assertEqual(
+        data_disk.GetDevicePath(),
+        '/dev/disk/by-id/google-pgsql-data',
+    )
 
 
 class GCENFSDiskTest(GCEDiskTest):
