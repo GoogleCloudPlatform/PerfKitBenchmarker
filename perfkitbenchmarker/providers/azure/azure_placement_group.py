@@ -30,9 +30,11 @@ FLAGS = flags.FLAGS
 
 PROXIMITY_PLACEMENT_GROUP = 'proximity-placement-group'
 AVAILABILITY_SET = 'availability-set'
+INFINIBAND = 'infiniband'
 _CLI_STRATEGY_ARGS_DICT = {
     PROXIMITY_PLACEMENT_GROUP: ['ppg'],
     AVAILABILITY_SET: ['vm', 'availability-set'],
+    INFINIBAND: ['vm', 'availability-set'],
 }
 
 
@@ -64,7 +66,7 @@ class AzurePlacementGroupSpec(placement_group.BasePlacementGroupSpec):
             option_decoders.EnumDecoder,
             {
                 'valid_values': set(
-                    [PROXIMITY_PLACEMENT_GROUP, AVAILABILITY_SET]
+                    [PROXIMITY_PLACEMENT_GROUP, AVAILABILITY_SET, INFINIBAND]
                     + list(placement_group.PLACEMENT_GROUP_OPTIONS)
                 ),
                 'default': placement_group.PLACEMENT_GROUP_NONE,
@@ -94,21 +96,37 @@ class AzurePlacementGroup(placement_group.BasePlacementGroup):
     if self.strategy == placement_group.PLACEMENT_GROUP_CLOSEST_SUPPORTED:
       self.strategy = PROXIMITY_PLACEMENT_GROUP
 
-  def _Create(self):
-    """Create the placement group."""
-    create_cmd = (
+  def _CreateCmd(self, strategy_args, placement_group_args):
+    return (
         [azure.AZURE_PATH]
-        + _CLI_STRATEGY_ARGS_DICT[self.strategy]
+        + strategy_args
         + [
             'create',
             '--resource-group',
-            self.resource_group,
-            '--name',
-            self.name,
-        ]
+            self.resource_group]
+        + placement_group_args
     )
+
+  def _Create(self):
+    """Create the placement group."""
+    suffix_args = []
     if self.region:
-      create_cmd.extend(['--location', self.region])
+      suffix_args.extend(['--location', self.region])
+    if self.strategy == INFINIBAND:
+      # IB requires an availability set.
+      # But to place VMs as close as possible, nest inside a PPG.
+      ppg_name = self.name + '-ppg'
+      create_cmd = self._CreateCmd(
+          _CLI_STRATEGY_ARGS_DICT[PROXIMITY_PLACEMENT_GROUP],
+          ['--name', ppg_name] + suffix_args,
+      )
+      vm_util.IssueCommand(create_cmd)
+      suffix_args += ['--ppg', ppg_name]
+
+    create_cmd = self._CreateCmd(
+        _CLI_STRATEGY_ARGS_DICT[self.strategy],
+        ['--name', self.name] + suffix_args,
+    )
     vm_util.IssueCommand(create_cmd)
 
   def _Delete(self):

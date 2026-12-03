@@ -614,7 +614,7 @@ class SlurmCluster(BaseCluster):
   @vm_util.Retry(
       fuzz=0,
       timeout=1800,
-      max_retries=5,
+      poll_interval=1,
       retryable_exceptions=(errors.Resource.RetryableCreationError,),
   )
   def _WaitForClusterReady(self):

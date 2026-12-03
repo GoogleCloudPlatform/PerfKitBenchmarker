@@ -280,6 +280,7 @@ class AWSCluster(cluster.SlurmCluster):
       # Rebooting a cluster VM will reset it completely.
       vm.Reboot = _NoReboot
       vm.PrepareVMEnvironment()
+      vm.RecordAdditionalMetadata()
 
     # Since worker uses headnode as proxy, setup headnode to avoid potential
     # race condition.

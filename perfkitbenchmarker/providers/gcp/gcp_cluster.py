@@ -183,10 +183,12 @@ class GceCluster(cluster.SlurmCluster):
     self.vms = [self.headnode_vm] + self.worker_vms
 
     def _SetupEnvironment(vm):
+      vm.WaitForBootCompletion()
       vm.RemoteCommand(
           f'sudo ln -s {self.nfs_path} {linux_packages.INSTALL_DIR}'
       )
       vm.PrepareVMEnvironment()
+      vm.RecordAdditionalMetadata()
 
     background_tasks.RunThreaded(_SetupEnvironment, self.vms)
     vm_util.GenerateSSHConfig(

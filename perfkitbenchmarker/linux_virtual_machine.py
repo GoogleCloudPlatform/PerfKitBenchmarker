@@ -3023,6 +3023,17 @@ class AlmaLinux10Mixin(RockyLinux10Mixin):
   """Class holding Alma Linux 10 specific VM methods and attributes."""
   OS_TYPE = os_types.ALMA_LINUX10
 
+  def PrepareVMEnvironment(self):
+    super().PrepareVMEnvironment()
+    self.InstallPackages('tuned')
+    self.RemoteCommand('sudo systemctl enable --now tuned')
+    self.RemoteCommand('sudo tuned-adm profile hpc-compute')
+    self.RemoteCommand(
+        'echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled')
+    self.RemoteCommand(
+        'echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag')
+    self.RemoteCommand('echo 1 | sudo tee /proc/sys/kernel/numa_balancing')
+
 
 class CoreOsMixin(BaseContainerLinuxMixin):
   """Class holding CoreOS Container Linux specific VM methods and attributes."""

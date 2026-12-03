@@ -106,3 +106,11 @@ deployment_groups:
       metadata:
         {{ controller_tags }}
       enable_controller_public_ips: true
+      enable_default_mounts: false
+
+      network_storage:
+      - server_ip: $(slurm_controller.slurm_cluster_name)-controller
+        remote_mount: /opt/apps
+        local_mount: /opt/apps
+        fs_type: nfs
+        mount_options: defaults,hard,intr
