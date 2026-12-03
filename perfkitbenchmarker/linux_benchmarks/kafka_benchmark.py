@@ -57,6 +57,7 @@ KAFKA_URL = f'https://downloads.apache.org/kafka/{KAFKA_VERSION.split("-")[1]}/{
 KAFKA_DIR = f'kafka_{KAFKA_VERSION}'
 KAFKA_TOPIC_NAME = 'kafka-benchmark-test'
 KAFKA_BROKER_PORT = 9092
+_BROKER_LOGS_SUBDIR = 'kraft-broker-logs'
 
 FLAGS = flags.FLAGS
 _KAFKA_NUM_PARTITIONS = flags.DEFINE_integer(
@@ -217,7 +218,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   time.sleep(5)
 
   broker_data_dir = (
-      f'{broker_vm.scratch_disks[0].mount_point}/kraft-broker-logs'
+      f'{broker_vm.scratch_disks[0].mount_point}/{_BROKER_LOGS_SUBDIR}'
   )
   broker_config = (
       'process.roles=broker\n'
@@ -793,32 +794,74 @@ def _GetBrokerFreeDiskSpaceGb(
     return 0.0
 
 
+def _GetRemainingTopicLogDirs(
+    broker_vm: virtual_machine.BaseVirtualMachine,
+    topic_name: str,
+) -> list[str]:
+  """Returns partition log directories still present on disk for `topic_name`.
+
+  Args:
+    broker_vm: The broker VM to inspect.
+    topic_name: The deleted Kafka topic name whose log directories should be
+      removed.
+
+  Returns:
+    A list of remaining directory names matching `{topic_name}-*`.
+  """
+  broker_data_dir = (
+      f'{broker_vm.scratch_disks[0].mount_point}/{_BROKER_LOGS_SUBDIR}'
+  )
+  stdout, _ = broker_vm.RemoteCommand(f'ls -1 {broker_data_dir}')
+  pattern = re.compile(rf'^{re.escape(topic_name)}-\d+(?:\.|$)')
+  return [entry for entry in stdout.splitlines() if pattern.match(entry)]
+
+
 def _WaitForBrokerDiskRecovery(
     broker_vm: virtual_machine.BaseVirtualMachine,
     initial_free_gb: float,
+    topic_name: str,
     recovery_threshold: float = 0.90,
     min_wait_seconds: int = 300,
     delay_multiplier: int = 4,
 ) -> None:
-  """Waits until free disk space on broker recovers near original capacity.
+  """Waits until deleted topic segments are removed and free space recovers.
+
+  Kafka defers unlinking deleted topic log directories by
+  `file.delete.delay.ms`. On large multi-TB scratch disks a single trial may
+  consume far less than `1 - recovery_threshold` of total capacity, so checking
+  free space alone returns before Kafka unlinks the previous trial's segments.
+  This waits out `file.delete.delay.ms`, polls until all `{topic_name}-*`
+  directories are gone and free space meets `recovery_threshold`, and flushes
+  filesystem metadata with `sync`.
 
   Args:
     broker_vm: The broker VM instance to monitor during cleanup.
     initial_free_gb: The initial available disk space in gigabytes captured
       before the trial run began.
+    topic_name: The deleted Kafka topic name whose partition log directories
+      must be unlinked before the next trial starts.
     recovery_threshold: The target fraction of initial free space (default
       0.90).
     min_wait_seconds: The minimum waiting timeout in seconds (default 300).
     delay_multiplier: Multiplier for file delete delay ms calculation (default
       4).
   """
-  if initial_free_gb <= 0:
-    return
+  delete_delay_seconds = _KAFKA_FILE_DELETE_DELAY_MS.value / 1000
+  if delete_delay_seconds > 0:
+    logging.info(
+        'Waiting %.1f seconds for Kafka file delete delay before checking'
+        ' broker disk recovery for topic %s.',
+        delete_delay_seconds,
+        topic_name,
+    )
+    time.sleep(delete_delay_seconds)
 
-  target_free_gb = initial_free_gb * recovery_threshold
+  target_free_gb = (
+      initial_free_gb * recovery_threshold if initial_free_gb > 0 else 0.0
+  )
   max_wait_seconds = max(
       min_wait_seconds,
-      int(_KAFKA_FILE_DELETE_DELAY_MS.value / 1000) * delay_multiplier,
+      int(delete_delay_seconds) * delay_multiplier,
   )
 
   @vm_util.Retry(
@@ -828,8 +871,28 @@ def _WaitForBrokerDiskRecovery(
       fuzz=0,
   )
   def _Wait() -> None:
-    curr_free_gb = _GetBrokerFreeDiskSpaceGb(broker_vm)
-    if curr_free_gb >= target_free_gb:
+    remaining_dirs = _GetRemainingTopicLogDirs(broker_vm, topic_name)
+    if remaining_dirs:
+      logging.info(
+          'Waiting for %d log directories of topic %s to be deleted.',
+          len(remaining_dirs),
+          topic_name,
+      )
+      raise DiskNotFullyRecoveredError()
+
+    if initial_free_gb > 0:
+      curr_free_gb = _GetBrokerFreeDiskSpaceGb(broker_vm)
+      if curr_free_gb < target_free_gb:
+        logging.info(
+            (
+                'Waiting for broker disk recovery: current free=%.1f GB,'
+                ' target=%.1f GB (initial=%.1f GB)'
+            ),
+            curr_free_gb,
+            target_free_gb,
+            initial_free_gb,
+        )
+        raise DiskNotFullyRecoveredError()
       logging.info(
           (
               'Broker disk space recovered: current free=%.1f GB,'
@@ -839,17 +902,7 @@ def _WaitForBrokerDiskRecovery(
           target_free_gb,
           initial_free_gb,
       )
-      return
-    logging.info(
-        (
-            'Waiting for broker disk recovery: current free=%.1f GB,'
-            ' target=%.1f GB (initial=%.1f GB)'
-        ),
-        curr_free_gb,
-        target_free_gb,
-        initial_free_gb,
-    )
-    raise DiskNotFullyRecoveredError()
+    broker_vm.RemoteCommand('sync')
 
   try:
     _Wait()
@@ -931,7 +984,7 @@ def _RunSingleTrial(
     return trial_results
   finally:
     _DeleteTopic(broker_vm, bootstrap_server, trial_topic_name)
-    _WaitForBrokerDiskRecovery(broker_vm, initial_free_gb)
+    _WaitForBrokerDiskRecovery(broker_vm, initial_free_gb, trial_topic_name)
 
 
 def _GetThroughputs(

@@ -878,6 +878,7 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
       mock_wait.assert_called_once()
       self.assertEqual(mock_wait.call_args[0][0], self.broker_vm)
       self.assertAlmostEqual(mock_wait.call_args[0][1], 286.10229492)
+      self.assertEqual(mock_wait.call_args[0][2], expected_topic)
 
       expected_metadata = {
           'kafka_num_records': 50_000,
@@ -956,30 +957,115 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
         kafka_benchmark._IsThroughputImproved(curr_samples, prev_samples)
     )
 
+  def testGetRemainingTopicLogDirs(self):
+    ls_stdout = (
+        'meta.properties\n'
+        '__cluster_metadata-0\n'
+        'test-topic-0\n'
+        'test-topic-1.42-delete\n'
+        'test-topic-extra-0\n'
+        'test-topic2-0\n'
+    )
+    self.broker_vm.RemoteCommand.return_value = (ls_stdout, '')
+
+    remaining = kafka_benchmark._GetRemainingTopicLogDirs(
+        self.broker_vm, 'test-topic'
+    )
+
+    self.broker_vm.RemoteCommand.assert_called_once_with(
+        'ls -1 /scratch/kraft-broker-logs'
+    )
+    self.assertEqual(remaining, ['test-topic-0', 'test-topic-1.42-delete'])
+
   @mock.patch.object(time, 'sleep')
   def testWaitForBrokerDiskRecovery(self, mock_sleep):
     self.broker_vm.RemoteCommand.side_effect = [
-        ('200_000_000\n', ''),  # first check: 200 GB < 270 GB target
-        ('250_000_000\n', ''),  # second check: 250 GB < 270 GB target
-        (
-            '280_000_000\n',
-            '',
-        ),  # third check: 280 GB >= 270 GB target (recovers)
+        ('meta.properties\n', ''),  # poll 1: topic dirs removed
+        ('200_000_000\n', ''),  # poll 1: 190.7 GB < 257.5 GB target
+        ('meta.properties\n', ''),  # poll 2: topic dirs removed
+        ('250_000_000\n', ''),  # poll 2: 238.4 GB < 257.5 GB target
+        ('meta.properties\n', ''),  # poll 3: topic dirs removed
+        ('280_000_000\n', ''),  # poll 3: 267.0 GB >= 257.5 GB target
+        ('', ''),  # sync
     ]
 
-    kafka_benchmark._WaitForBrokerDiskRecovery(self.broker_vm, 286.10)
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 286.10, 'test-topic'
+    )
 
-    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 3)
-    self.assertEqual(mock_sleep.call_count, 2)
+    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 7)
+    self.assertEqual(
+        self.broker_vm.RemoteCommand.call_args_list[-1], mock.call('sync')
+    )
+    self.assertEqual(
+        mock_sleep.call_args_list,
+        [mock.call(60.0), mock.call(15), mock.call(15)],
+    )
+
+  @mock.patch.object(time, 'sleep')
+  def testWaitForBrokerDiskRecoveryWaitsForTopicLogDeletion(self, mock_sleep):
+    # Even on multi-TB disks where free space stays well above 90%, recovery
+    # must wait until all deleted topic directories are unlinked.
+    self.broker_vm.RemoteCommand.side_effect = [
+        ('meta.properties\ntest-topic-0.123-delete\n', ''),  # poll 1
+        ('meta.properties\ntest-topic-1.456-delete\n', ''),  # poll 2
+        ('meta.properties\nother-topic-0\n', ''),  # poll 3: dirs gone
+        ('3355443200\n', ''),  # poll 3: 3200 GB >= 2943 GB
+        ('', ''),  # sync
+    ]
+
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 3270.0, 'test-topic'
+    )
+
+    self.assertEqual(
+        self.broker_vm.RemoteCommand.call_args_list,
+        [
+            mock.call('ls -1 /scratch/kraft-broker-logs'),
+            mock.call('ls -1 /scratch/kraft-broker-logs'),
+            mock.call('ls -1 /scratch/kraft-broker-logs'),
+            mock.call(
+                "df -k /scratch | tail -1 | awk '{print $4}'",
+                ignore_failure=True,
+            ),
+            mock.call('sync'),
+        ],
+    )
+    self.assertEqual(
+        mock_sleep.call_args_list,
+        [mock.call(60.0), mock.call(15), mock.call(15)],
+    )
 
   @mock.patch.object(time, 'sleep')
   def testWaitForBrokerDiskRecoveryBorderlineThreshold(self, mock_sleep):
     # 90.5 GB is exactly between 90.0 (0.90 * 100) and 91.0
-    self.broker_vm.RemoteCommand.return_value = ('94_896_128\n', '')
+    self.broker_vm.RemoteCommand.side_effect = [
+        ('meta.properties\n', ''),
+        ('94_896_128\n', ''),
+        ('', ''),  # sync
+    ]
 
-    kafka_benchmark._WaitForBrokerDiskRecovery(self.broker_vm, 100.0)
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 100.0, 'test-topic'
+    )
 
-    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 1)
+    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 3)
+    mock_sleep.assert_called_once_with(60.0)
+
+  @mock.patch.object(time, 'sleep')
+  @flagsaver.flagsaver(kafka_file_delete_delay_ms=0)
+  def testWaitForBrokerDiskRecoveryZeroDeleteDelay(self, mock_sleep):
+    self.broker_vm.RemoteCommand.side_effect = [
+        ('meta.properties\n', ''),
+        ('94_896_128\n', ''),
+        ('', ''),  # sync
+    ]
+
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 100.0, 'test-topic'
+    )
+
+    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 3)
     mock_sleep.assert_not_called()
 
   @mock.patch.object(time, 'sleep')
@@ -989,14 +1075,21 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
     # 89.5 GB = 89.5 * 1024 * 1024 KB = 93847552 KB
     # 90.1 GB = 90.1 * 1024 * 1024 KB = 94476697 KB (rounded down)
     self.broker_vm.RemoteCommand.side_effect = [
+        ('meta.properties\n', ''),
         ('93847552\n', ''),
+        ('meta.properties\n', ''),
         ('94476697\n', ''),
+        ('', ''),  # sync
     ]
 
-    kafka_benchmark._WaitForBrokerDiskRecovery(self.broker_vm, 100.0)
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 100.0, 'test-topic'
+    )
 
-    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 2)
-    mock_sleep.assert_called_once_with(15)
+    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 5)
+    self.assertEqual(
+        mock_sleep.call_args_list, [mock.call(60.0), mock.call(15)]
+    )
 
   def testGetBrokerFreeDiskSpaceGbError(self):
     self.broker_vm.RemoteCommand.return_value = ('invalid_float\n', '')
@@ -1008,10 +1101,29 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
     )
     self.assertEqual(free_gb, 0.0)
 
-  def testWaitForBrokerDiskRecoveryInitialZeroOrNegative(self):
-    kafka_benchmark._WaitForBrokerDiskRecovery(self.broker_vm, 0.0)
+  @mock.patch.object(time, 'sleep')
+  def testWaitForBrokerDiskRecoveryInitialZeroOrNegative(self, mock_sleep):
+    self.broker_vm.RemoteCommand.side_effect = [
+        ('test-topic-0.123-delete\n', ''),
+        ('meta.properties\n', ''),
+        ('', ''),  # sync
+    ]
 
-    self.broker_vm.RemoteCommand.assert_not_called()
+    kafka_benchmark._WaitForBrokerDiskRecovery(
+        self.broker_vm, 0.0, 'test-topic'
+    )
+
+    self.assertEqual(
+        self.broker_vm.RemoteCommand.call_args_list,
+        [
+            mock.call('ls -1 /scratch/kraft-broker-logs'),
+            mock.call('ls -1 /scratch/kraft-broker-logs'),
+            mock.call('sync'),
+        ],
+    )
+    self.assertEqual(
+        mock_sleep.call_args_list, [mock.call(60.0), mock.call(15)]
+    )
 
   @mock.patch.object(time, 'time')
   @mock.patch.object(time, 'sleep')
@@ -1020,18 +1132,25 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
     # Attempt 1 -> time 100.0 + 15 <= 400.0 (sleep)
     # Attempt 2 -> time 500.0 + 15 >= 400.0 (timeout)
     mock_time.side_effect = [100.0, 100.0, 500.0, 501.0]
-    self.broker_vm.RemoteCommand.return_value = ('100_000_000\n', '')
+    self.broker_vm.RemoteCommand.side_effect = [
+        ('meta.properties\n', ''),
+        ('100_000_000\n', ''),
+        ('meta.properties\n', ''),
+        ('100_000_000\n', ''),
+    ]
 
     with mock.patch.object(kafka_benchmark.logging, 'warning') as mock_warning:
       kafka_benchmark._WaitForBrokerDiskRecovery(
-          self.broker_vm, 286.10, min_wait_seconds=300
+          self.broker_vm, 286.10, 'test-topic', min_wait_seconds=300
       )
       mock_warning.assert_called_once_with(
           'Broker disk space did not fully recover within %s seconds.', 300
       )
 
-    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 2)
-    mock_sleep.assert_called_once_with(15)
+    self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 4)
+    self.assertEqual(
+        mock_sleep.call_args_list, [mock.call(60.0), mock.call(15)]
+    )
 
   @mock.patch.object(time, 'time')
   @mock.patch.object(time, 'sleep')
@@ -1045,18 +1164,24 @@ class KafkaBenchmarkRunTest(KafkaBenchmarkTestCaseBase):
     # Attempt 2 -> time 484.5 + 15 = 499.5 <= 500.0 (sleep).
     # Attempt 3 -> time 550.0 + 15 > 500.0 (timeout)
     mock_time.side_effect = [100.0, 100.0, 484.5, 550.0, 551.0]
-    self.broker_vm.RemoteCommand.return_value = ('100_000_000\n', '')
+    self.broker_vm.RemoteCommand.return_value = (
+        'test-topic-0.123-delete\n',
+        '',
+    )
 
     with mock.patch.object(kafka_benchmark.logging, 'warning') as mock_warning:
       kafka_benchmark._WaitForBrokerDiskRecovery(
-          self.broker_vm, 286.10, min_wait_seconds=300
+          self.broker_vm, 286.10, 'test-topic', min_wait_seconds=300
       )
       mock_warning.assert_called_once_with(
           'Broker disk space did not fully recover within %s seconds.', 400
       )
 
     self.assertLen(self.broker_vm.RemoteCommand.call_args_list, 3)
-    self.assertLen(mock_sleep.call_args_list, 2)
+    self.assertEqual(
+        mock_sleep.call_args_list,
+        [mock.call(100.0), mock.call(15), mock.call(15)],
+    )
 
   def testRunSweepAllThreads(self):
     def _mock_single(spec, num_threads, num_records):
