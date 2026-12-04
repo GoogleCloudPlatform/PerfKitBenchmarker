@@ -31,12 +31,30 @@ class DbUtilTest(unittest.TestCase):
     generates [lower, upper, digits] only.
     """
     # Try 1000 random passwords.
+    allowed_chars = set(string.ascii_letters + string.digits + '-')
+    passwords = set()
     for _ in range(1000):
       password = db_util.GenerateRandomDbPassword()
-      self.assertGreaterEqual(
+      passwords.add(password)
+      self.assertEqual(
           len(password),
-          8,
-          f'password {password} is too short',
+          26,
+          f'password {password} has unexpected length',
+      )
+      self.assertIn(
+          password[0],
+          string.ascii_letters,
+          f'password {password} must start with a letter',
+      )
+      self.assertLessEqual(
+          set(password),
+          allowed_chars,
+          f'password {password} must contain only ASCII alphanumerics and "-"',
+      )
+      self.assertIn(
+          '-',
+          password,
+          f'password {password} must have a "-" symbol',
       )
       self.assertTrue(
           set(password) & set(string.ascii_uppercase),
@@ -50,6 +68,7 @@ class DbUtilTest(unittest.TestCase):
           set(password) & set(string.digits),
           f'password {password} must have at least one digit',
       )
+    self.assertEqual(len(passwords), 1000)
 
 
 if __name__ == '__main__':

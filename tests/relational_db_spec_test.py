@@ -105,7 +105,7 @@ class RelationalDbSpecTestCase(pkb_common_test_case.PkbCommonTestCase):
         _COMPONENT, flag_values=FLAGS, **self.minimal_spec
     )
     self.assertIsInstance(result.database_password, str)
-    self.assertEqual(len(result.database_password), 13)
+    self.assertNotEmpty(result.database_password)
 
   def testRandomDatabasePassword(self):
     spec = _mergeDicts(self.minimal_spec, {'database_password': 'fakepassword'})

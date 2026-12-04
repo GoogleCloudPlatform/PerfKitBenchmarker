@@ -1,11 +1,15 @@
 """Module containing database utility functions."""
 
 import random
+import secrets
 import string
-import uuid
+
+_PASSWORD_ALPHABET = string.ascii_letters + string.digits
+# 26 chars (>128-bit CSPRNG entropy; <=30 for RDS Oracle, <=32 Spanner Omni).
+_RANDOM_PASSWORD_SUFFIX_LENGTH = 21
 
 
-def GenerateRandomDbPassword():
+def GenerateRandomDbPassword() -> str:
   """Generate a strong random password.
 
    # pylint: disable=line-too-long
@@ -14,11 +18,20 @@ def GenerateRandomDbPassword():
   # pylint: enable=line-too-long
 
   Returns:
-    A random database password.
+    A 26-character database password containing only ASCII alphanumerics and
+    '-', starting with a letter and including upper, lower, digit, and '-'.
   """
-  prefix = [
-      random.choice(string.ascii_lowercase),
-      random.choice(string.ascii_uppercase),
-      random.choice(string.digits),
+  first = secrets.choice(string.ascii_letters)
+  required = [
+      secrets.choice(string.ascii_lowercase),
+      secrets.choice(string.ascii_uppercase),
+      secrets.choice(string.digits),
+      '-',
   ]
-  return ''.join(prefix) + str(uuid.uuid4())[:10]
+  fully_random = [
+      secrets.choice(_PASSWORD_ALPHABET)
+      for _ in range(_RANDOM_PASSWORD_SUFFIX_LENGTH)
+  ]
+  rest = required + fully_random
+  secrets.SystemRandom().shuffle(rest)
+  return first + ''.join(rest)
