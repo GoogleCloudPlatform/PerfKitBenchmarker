@@ -108,7 +108,17 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
     benchmark_spec: The benchmark specification. Contains all data that is
       required to run the benchmark.
   """
+  PrepareDb(benchmark_spec, benchmark_spec.relational_db)
 
+
+def PrepareDb(benchmark_spec: bm_spec.BenchmarkSpec, db: Any) -> None:
+  """Prepares BenchBase against an explicit database resource.
+
+  Args:
+    benchmark_spec: The benchmark specification.
+    db: Database resource exposing `RunDDLQuery` / `RunSqlQuery` and optional
+      `spanner_restored` attribute.
+  """
   vms = benchmark_spec.vms
   client_vm = vms[0]
 
@@ -119,9 +129,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   benchbase.CreateConfigFile(client_vm)
 
   if FLAGS.db_engine == sql_engine_utils.AURORA_DSQL_POSTGRES:
-    dsql: aws_aurora_dsql_db.AwsAuroraDsqlRelationalDb = (
-        benchmark_spec.relational_db  # pyrefly: ignore[bad-assignment]
-    )
+    dsql: aws_aurora_dsql_db.AwsAuroraDsqlRelationalDb = db
     # Ideally we want to use endpoint from get-cluster command but it's not
     # returning endpoint as documented. That said this hard-coded endpoint
     # construction is also documented so should be reliable.
@@ -135,7 +143,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   )
   spanner_create_from_raw: bool = (
       FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES
-      and not getattr(benchmark_spec.relational_db, 'spanner_restored', False)
+      and not getattr(db, 'spanner_restored', False)
   )
   if dsql_create_from_raw or spanner_create_from_raw:
     profile: str = (
@@ -152,7 +160,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
     client_vm.RemoteCommand(load_command)
 
   if FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES:
-    benchmark_spec.relational_db.RunDDLQuery(  # pyrefly: ignore[missing-attribute]
+    db.RunDDLQuery(
         'ANALYZE;', timeout=_SPANNER_ANALYZE_TIMEOUT, async_proc=True
     )
   elif FLAGS.db_engine == sql_engine_utils.AURORA_DSQL_POSTGRES:
@@ -168,7 +176,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
         'ANALYZE public.warehouse;',
     ]
     for query in queries:
-      benchmark_spec.relational_db.RunSqlQuery(query)  # pyrefly: ignore[missing-attribute]
+      db.RunSqlQuery(query)
 
 
 def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> List[sample.Sample]:
@@ -176,6 +184,21 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> List[sample.Sample]:
 
   Args:
     benchmark_spec: The benchmark specification.
+
+  Returns:
+    A list of sample.Sample objects.
+  """
+  return RunDb(benchmark_spec, benchmark_spec.relational_db)
+
+
+def RunDb(
+    benchmark_spec: bm_spec.BenchmarkSpec, db: Any
+) -> List[sample.Sample]:
+  """Runs the BenchBase benchmark against an explicit database resource.
+
+  Args:
+    benchmark_spec: The benchmark specification.
+    db: Database resource exposing `GetResourceMetadata()`.
 
   Returns:
     A list of sample.Sample objects.
@@ -212,7 +235,7 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> List[sample.Sample]:
       _WORKLOAD_DURATION.value,
   )
   client_vm.RemoteCommand(run_command)
-  metadata = benchmark_spec.relational_db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
+  metadata = db.GetResourceMetadata()
   return benchbase.ParseResults(client_vm, metadata)
 
 
