@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import inspect
 import os
 import shlex
@@ -887,6 +888,134 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
 
     with self.assertRaises(errors.Config.InvalidValue):
       db._ApplyDbFlags()
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='PsqlTableOutput',
+          psql_stdout=(
+              f'  coalesce  \n------------\n {32 * 1024 * 1024 * 1024}\n'
+              '(1 row)\n'
+          ),
+          expected_gb=32.0,
+      ),
+      dict(
+          testcase_name='BareNumericOutput',
+          psql_stdout=f'{320 * 1024 * 1024 * 1024}\n',
+          expected_gb=320.0,
+      ),
+  )
+  def testCollectMetricsParsesPsqlOutputAndEmitsDiskBytesUsed(
+      self, psql_stdout: str, expected_gb: float
+  ):
+    """Verifies CollectMetrics parses psql byte output into GB samples."""
+    # Arrange
+    db = self._CreateDbFromYaml()
+    mock_query_tools = mock.Mock()
+    mock_query_tools.IssueSqlCommand.return_value = (psql_stdout, '')
+    self.enter_context(
+        mock.patch.object(
+            azure_databricks_lakebase.AzureDatabricksLakebase,
+            'client_vm_query_tools',
+            new_callable=mock.PropertyMock,
+            return_value=mock_query_tools,
+        )
+    )
+    start_time = datetime.datetime(2026, 12, 1, 12, 0, 0)
+    end_time = datetime.datetime(2026, 12, 1, 13, 0, 0)
+
+    # Act
+    samples = db.CollectMetrics(start_time, end_time)
+
+    # Assert
+    with self.subTest(name='sql_query_issued'):
+      mock_query_tools.IssueSqlCommand.assert_called_once_with(
+          azure_databricks_lakebase._TOTAL_DB_SIZE_SQL
+      )
+    with self.subTest(name='disk_bytes_used_samples'):
+      by_metric = {s.metric: s for s in samples}
+      self.assertEqual(
+          set(by_metric),
+          {
+              'disk_bytes_used_min',
+              'disk_bytes_used_max',
+              'disk_bytes_used_average',
+              'disk_bytes_used_time_series',
+          },
+      )
+      for name in (
+          'disk_bytes_used_min',
+          'disk_bytes_used_max',
+          'disk_bytes_used_average',
+      ):
+        self.assertAlmostEqual(by_metric[name].value, expected_gb)
+        self.assertEqual(by_metric[name].unit, 'GB')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='UnparseableOutput',
+          psql_stdout='ERROR: permission denied\n',
+          side_effect=None,
+      ),
+      dict(
+          testcase_name='EmptyOutput',
+          psql_stdout='',
+          side_effect=None,
+      ),
+      dict(
+          testcase_name='RemoteCommandError',
+          psql_stdout=None,
+          side_effect=errors.VirtualMachine.RemoteCommandError('psql failed'),
+      ),
+  )
+  def testCollectMetricsHandlesSqlErrors(
+      self,
+      psql_stdout: str | None,
+      side_effect: Exception | None,
+  ):
+    """Verifies CollectMetrics returns empty when SQL query or parsing fails."""
+    # Arrange
+    db = self._CreateDbFromYaml()
+    mock_query_tools = mock.Mock()
+    if side_effect is not None:
+      mock_query_tools.IssueSqlCommand.side_effect = side_effect
+    else:
+      mock_query_tools.IssueSqlCommand.return_value = (psql_stdout, '')
+    self.enter_context(
+        mock.patch.object(
+            azure_databricks_lakebase.AzureDatabricksLakebase,
+            'client_vm_query_tools',
+            new_callable=mock.PropertyMock,
+            return_value=mock_query_tools,
+        )
+    )
+    start_time = datetime.datetime(2026, 12, 1, 12, 0, 0)
+    end_time = datetime.datetime(2026, 12, 1, 13, 0, 0)
+
+    # Act
+    samples = db.CollectMetrics(start_time, end_time)
+
+    # Assert
+    self.assertEqual(samples, [])
+
+  def testCollectMetricsWithoutQueryToolsReturnsEmpty(self):
+    # Arrange
+    db = self._CreateDbFromYaml()
+    self.enter_context(
+        mock.patch.object(
+            azure_databricks_lakebase.AzureDatabricksLakebase,
+            'client_vm_query_tools',
+            new_callable=mock.PropertyMock,
+            return_value=None,
+        )
+    )
+    start_time = datetime.datetime(2026, 12, 1, 12, 0, 0)
+    end_time = datetime.datetime(2026, 12, 1, 13, 0, 0)
+
+    # Act
+    samples = db.CollectMetrics(start_time, end_time)
+
+    # Assert
+    self.assertEqual(samples, [])
 
 
 if __name__ == '__main__':

@@ -19,6 +19,7 @@ on the runner.
 """
 
 import configparser
+import datetime
 import json
 import logging
 import os
@@ -32,6 +33,7 @@ from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import relational_db_spec
+from perfkitbenchmarker import sample
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.configs import spec
@@ -60,6 +62,17 @@ DATABRICKS_CONF_FILE = '.databrickscfg'
 HTTP_TIMEOUT_SECONDS = 60
 OPERATION_POLL_INTERVAL_SECONDS = 5
 OPERATION_TIMEOUT_SECONDS = 600
+# Lakebase's branch REST API status.logical_size_bytes lags behind recent writes
+# (reporting 0 on fresh benchmark projects), so query PostgreSQL directly for
+# real-time logical size across all accessible non-template databases.
+# Note: Switch this SQL-based collection to Databricks Lakebase observability
+# monitoring once available:
+# https://docs.databricks.com/aws/en/oltp/projects/observability-telemetry-reference#database_gauges
+_TOTAL_DB_SIZE_SQL = (
+    'SELECT COALESCE(SUM(pg_database_size(datname)), 0) '
+    'FROM pg_database '
+    "WHERE NOT datistemplate AND has_database_privilege(datname, 'CONNECT')"
+)
 
 _NONE_OK = {'default': None, 'none_ok': True}
 # JSON fields whose values must never be logged.
@@ -702,3 +715,63 @@ class AzureDatabricksLakebase(relational_db.BaseRelationalDb):
         'machine_type': machine_type,
     })
     return metadata
+
+  def _GetMetricsToCollect(self) -> list[relational_db.MetricSpec]:
+    """Returns the Lakebase metrics to collect after a benchmark run."""
+    return [
+        relational_db.MetricSpec(
+            provider_name='pg_database_size',
+            sample_name='disk_bytes_used',
+            unit='GB',
+            conversion_func=lambda x: x / (1024 * 1024 * 1024),
+        )
+    ]
+
+  def _CollectProviderMetric(
+      self,
+      metric: relational_db.MetricSpec,
+      start_time: datetime.datetime,
+      end_time: datetime.datetime,
+      collect_percentiles: bool = False,
+  ) -> list[sample.Sample]:
+    """Collects logical database storage size via PostgreSQL SQL."""
+    del start_time  # SQL reports the current logical size snapshot.
+    if metric.provider_name != 'pg_database_size':
+      return []
+    if not self.client_vm_query_tools:
+      logging.warning(
+          'Cannot collect %s for Lakebase project %s without query tools.',
+          metric.sample_name,
+          self.project_id,
+      )
+      return []
+
+    try:
+      stdout, _ = self.client_vm_query_tools.IssueSqlCommand(
+          _TOTAL_DB_SIZE_SQL
+      )
+    except (errors.VirtualMachine.RemoteCommandError, ValueError) as err:
+      logging.warning(
+          'Failed to query Lakebase database size for project %s: %s',
+          self.project_id,
+          err,
+      )
+      return []
+
+    match = re.search(r'(?m)^\s*(\d+(?:\.\d+)?)\s*$', stdout)
+    if not match:
+      logging.warning(
+          'Unable to parse Lakebase database size from psql output: %r',
+          stdout,
+      )
+      return []
+
+    value = float(match.group(1))
+    if metric.conversion_func:
+      value = metric.conversion_func(value)
+    return self._CreateSamples(
+        [(end_time, value)],
+        metric.sample_name,
+        metric.unit,
+        collect_percentiles,
+    )
