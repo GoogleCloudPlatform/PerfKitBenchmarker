@@ -271,6 +271,66 @@ class RelationalDbUnmanagedTestCase(pkb_common_test_case.PkbCommonTestCase):
         'sqlcmd -C -S 1.1.1.1 -U root -P perfkitbenchmarker -Q "Select 1"',
     )
 
+  def testMakeSqlserverCommandHighAvailability(self):
+    FLAGS['use_managed_db'].parse(False)
+    sqlserver_ha_spec = relational_db_spec.RelationalDbSpec(
+        _COMPONENT,
+        flag_values=FLAGS,
+        high_availability=True,
+        **self.min_sqlserver_spec,
+    )
+    db = FakeSQLServerRelationalDb(sqlserver_ha_spec)
+    db.SetVms({
+        'default': [CreateTestLinuxVm()],
+        'servers_replicas': [CreateTestLinuxVm()],
+        'controller': [CreateTestLinuxVm()],
+    })
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = '1.1.1.1'
+    db.port = db.GetDefaultPort()
+    self.assertEqual(
+        db.client_vm_query_tools.MakeSqlCommand('Select 1'),
+        'sqlcmd -C -S 1.1.1.1 -U root -P perfkitbenchmarker -M -Q "Select 1"',
+    )
+
+  def testRunSqlserverScript(self):
+    FLAGS['use_managed_db'].parse(False)
+    db = FakeSQLServerRelationalDb(self.sqlserver_spec)
+    db.SetVms({'default': [CreateTestLinuxVm()]})
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = '1.1.1.1'
+    db.port = db.GetDefaultPort()
+    with mock.patch.object(db.client_vm, 'RemoteCommand') as remote_command:
+      db.client_vm_query_tools.RunSqlScript('script.sql')
+    remote_command.assert_called_once_with(
+        '/opt/mssql-tools/bin/sqlcmd -C -S 1.1.1.1 -U root '
+        '-P perfkitbenchmarker  -i script.sql'
+    )
+
+  def testRunSqlserverScriptHighAvailability(self):
+    FLAGS['use_managed_db'].parse(False)
+    sqlserver_ha_spec = relational_db_spec.RelationalDbSpec(
+        _COMPONENT,
+        flag_values=FLAGS,
+        high_availability=True,
+        **self.min_sqlserver_spec,
+    )
+    db = FakeSQLServerRelationalDb(sqlserver_ha_spec)
+    db.SetVms({
+        'default': [CreateTestLinuxVm()],
+        'servers_replicas': [CreateTestLinuxVm()],
+        'controller': [CreateTestLinuxVm()],
+    })
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = '1.1.1.1'
+    db.port = db.GetDefaultPort()
+    with mock.patch.object(db.client_vm, 'RemoteCommand') as remote_command:
+      db.client_vm_query_tools.RunSqlScript('script.sql')
+    remote_command.assert_called_once_with(
+        '/opt/mssql-tools/bin/sqlcmd -C -S 1.1.1.1 -U root '
+        '-P perfkitbenchmarker -M  -i script.sql'
+    )
+
   def testMakeSqlserverCommandWithLocalHost(self):
     FLAGS['use_managed_db'].parse(False)
     db = FakeSQLServerRelationalDb(self.sqlserver_spec)

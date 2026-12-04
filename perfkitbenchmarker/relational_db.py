@@ -406,6 +406,7 @@ class BaseRelationalDb(resource.BaseResource):
         self.port,
         self.spec.database_username,
         self.spec.database_password,
+        high_availability=self.spec.high_availability,
     )
 
   # TODO(user): Deprecate in favor of client_vms_query_tools

@@ -103,6 +103,7 @@ class DbConnectionProperties:
   instance_name: str | None = None
   database_name: str | None = None
   project: str | None = None
+  high_availability: bool = False
 
 
 class ISQLQueryTools(metaclass=abc.ABCMeta):
@@ -552,6 +553,8 @@ class SqlServerCliQueryTools(ISQLQueryTools):
         self.connection_properties.database_username,
         self.connection_properties.database_password,
     )
+    if self.connection_properties.high_availability:
+      sqlserver_command += '-M '
     if database_name:
       sqlserver_command += '-d %s ' % database_name
 
@@ -580,6 +583,8 @@ class SqlServerCliQueryTools(ISQLQueryTools):
         self.connection_properties.database_username,
         self.connection_properties.database_password,
     )
+    if self.connection_properties.high_availability:
+      sqlserver_command += '-M '
     if database_name:
       sqlserver_command += '-d %s ' % database_name
 
