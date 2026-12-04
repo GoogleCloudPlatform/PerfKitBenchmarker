@@ -829,14 +829,19 @@ def _RunSysbench(vms, metadata, benchmark_spec, sysbench_thread_count):
   run_seconds = FLAGS.sysbench_run_seconds
   logging.info('Sysbench real run, duration is %d', run_seconds)
 
-  if _SCALEUP_CLIENTS_TEST.value:
-    return _RunScaleUpClientsBenchmark(
-        vms, run_seconds, benchmark_spec, sysbench_thread_count, metadata
-    )
+  db = benchmark_spec.relational_db
+  db.LogDatabaseDebugInfo()
+  try:
+    if _SCALEUP_CLIENTS_TEST.value:
+      return _RunScaleUpClientsBenchmark(
+          vms, run_seconds, benchmark_spec, sysbench_thread_count, metadata
+      )
 
-  stdout, _ = _IssueSysbenchCommand(
-      vm, run_seconds, benchmark_spec, sysbench_thread_count
-  )
+    stdout, _ = _IssueSysbenchCommand(
+        vm, run_seconds, benchmark_spec, sysbench_thread_count
+    )
+  finally:
+    db.LogDatabaseDebugInfo()
 
   logging.info('\n Parsing Sysbench Results...\n')
 

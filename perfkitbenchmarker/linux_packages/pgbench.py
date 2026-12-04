@@ -189,6 +189,7 @@ def RunPgBench(
     else:
       jobs = min(client, 16)
 
+    relational_db.LogDatabaseDebugInfo()
     start_time = datetime.datetime.now()
     ulimit_cmd = (
         f'ulimit -n {_PGBENCH_OPEN_FILE_LIMIT.value} && '
@@ -203,8 +204,11 @@ def RunPgBench(
     )
     if file and path:
       command = f'cd {path} && {command} --file={file}'
-    _, stderr = vm.RobustRemoteCommand(command)
-    end_time = datetime.datetime.now()
+    try:
+      _, stderr = vm.RobustRemoteCommand(command)
+    finally:
+      end_time = datetime.datetime.now()
+      relational_db.LogDatabaseDebugInfo()
     samples = MakeSamplesFromOutput(stderr, client, jobs, metadata)
     samples.extend(relational_db.CollectMetrics(start_time, end_time))
     publisher.PublishRunStageSamples(benchmark_spec, samples)
