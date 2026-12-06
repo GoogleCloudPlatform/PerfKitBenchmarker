@@ -72,7 +72,14 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     }
     return spec, [server_vm_0, server_vm_1], client_vm
 
-  def _StubPrepareCollaborators(self):
+  def _StubPrepareCollaborators(
+      self,
+      measure_return_value: tuple[int, int, int] = (
+          10 * 1024**2,
+          100 * 1024**2,
+          5000 * 1024**3,
+      ),
+  ):
     mock_precondition = self.enter_context(
         mock.patch.object(
             lssd_workloads_util,
@@ -119,6 +126,28 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
         )
     )
     mock_pending.return_value = [0, 0]
+    self.enter_context(
+        mock.patch.object(
+            cassandra, 'FlushKeyspace', autospec=True, spec_set=True
+        )
+    )
+    mock_measure = self.enter_context(
+        mock.patch.object(
+            cassandra,
+            'MeasureKeyspaceAndDiskUsage',
+            autospec=True,
+            spec_set=True,
+        )
+    )
+    mock_measure.return_value = measure_return_value
+    self.enter_context(
+        mock.patch.object(
+            cassandra_stress_benchmark,
+            'RunCassandraStressOnClient',
+            autospec=True,
+            spec_set=True,
+        )
+    )
     self.enter_context(
         mock.patch.object(
             cassandra_stress_benchmark,
@@ -372,6 +401,10 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     self.assertEqual(parsed_yaml['row_cache_size'], '0MiB')
     self.assertIsNone(parsed_yaml['key_cache_size'])
     self.assertNotIn('disk_access_mode', parsed_yaml)
+    self.assertEqual(parsed_yaml['commitlog_sync'], 'periodic')
+    self.assertEqual(parsed_yaml['commitlog_sync_period'], '10000ms')
+    self.assertNotIn('commitlog_sync_group_window', parsed_yaml)
+    self.assertEqual(parsed_yaml['trickle_fsync_interval'], '10240KiB')
     for call in server_vm.RemoteCommand.call_args_list:
       self.assertNotIn('jvm-server.options', call.args[0])
     self.assertIn(
@@ -386,6 +419,10 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     self.assertNotIn('key_cache_size', metadata)
     self.assertNotIn('disk_access_mode', metadata)
     self.assertNotIn('jvm_heap_size', metadata)
+    self.assertEqual(metadata['commitlog_sync'], 'periodic')
+    self.assertEqual(metadata['commitlog_sync_period'], '10000ms')
+    self.assertNotIn('commitlog_sync_group_window', metadata)
+    self.assertEqual(metadata['trickle_fsync_interval'], '10240KiB')
 
   @flagsaver.flagsaver(
       cassandra_yaml_template_path='cassandra/cassandra-lssd.yaml.j2',
@@ -1029,9 +1066,9 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
         )
     )
 
-    def record_snapshot(vm):
+    def record_snapshot(vm, compaction_strategy='SizeTieredCompactionStrategy'):
       with lock:
-        events.append(('snapshot', vm.name))
+        events.append(('snapshot', vm.name, compaction_strategy))
 
     mock_create_snapshot.side_effect = record_snapshot
 
@@ -1043,6 +1080,13 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
         server_vms,
     )
     self.assertEqual(events[0], ('wait_compaction', 2))
+    self.assertCountEqual(
+        events[1:],
+        [
+            ('snapshot', 'server-0', 'SizeTieredCompactionStrategy'),
+            ('snapshot', 'server-1', 'SizeTieredCompactionStrategy'),
+        ],
+    )
 
   @flagsaver.flagsaver(
       cassandra_reconfigure_on_run=True,
@@ -1213,6 +1257,523 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
       cassandra_stress_benchmark.ReconfigureClusterForRun(server_vms)
 
     mock_restore.assert_not_called()
+
+  def test_fill_disk_to_occupancy_writes_aligned_fio_pad_file(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    scratch_disk = mock.MagicMock()
+    scratch_disk.mount_point = '/scratch'
+    server_vm.scratch_disks = [scratch_disk]
+    gib = 1024**3
+    # 5700 GiB usable (380 GiB used + 5320 GiB avail, plus 512 KiB unaligned
+    # tail) -> 80% target (4560 GiB) needs 4180 GiB - 1 MiB aligned.
+    used_bytes = 380 * gib + 512 * 1024
+    avail_bytes = 5320 * gib - 512 * 1024
+    expected_pad_bytes = 4180 * gib - 1024 * 1024
+    server_vm.RemoteCommand.side_effect = [
+        ('', ''),
+        (f'Used Avail\n{used_bytes} {avail_bytes}\n', ''),
+    ]
+    server_vm.RobustRemoteCommand.return_value = ('fio summary', '')
+
+    with flagsaver.flagsaver(lssd_occupancy_target_percent=80.0):
+      lssd_workloads_util.FillServerDisksToOccupancyIfEnabled([server_vm])
+
+    self.assertEqual(
+        server_vm.RemoteCommand.call_args_list,
+        [
+            mock.call('sudo rm -f /scratch/lssd_occupancy_pad.bin'),
+            mock.call('df -B1 --output=used,avail /scratch'),
+        ],
+    )
+    server_vm.InstallPackages.assert_called_once_with('fio')
+    server_vm.RobustRemoteCommand.assert_called_once_with(
+        'sudo fio --ioengine=libaio --direct=1 --rw=write --bs=1M '
+        f'--iodepth=64 --randrepeat=0 --size={expected_pad_bytes} '
+        '--group_reporting --name=occupancy_pad '
+        '--filename=/scratch/lssd_occupancy_pad.bin'
+    )
+
+  def test_fill_disk_to_occupancy_skips_when_already_at_target(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    scratch_disk = mock.MagicMock()
+    scratch_disk.mount_point = '/scratch'
+    server_vm.scratch_disks = [scratch_disk]
+    gib = 1024**3
+    server_vm.RemoteCommand.side_effect = [
+        ('', ''),
+        (f'Used Avail\n{310 * gib} {45 * gib}\n', ''),
+    ]
+
+    with flagsaver.flagsaver(lssd_occupancy_target_percent=80.0):
+      lssd_workloads_util.FillServerDisksToOccupancyIfEnabled([server_vm])
+
+    server_vm.InstallPackages.assert_not_called()
+    server_vm.RobustRemoteCommand.assert_not_called()
+
+  def test_fill_disk_to_occupancy_handles_99_percent_of_usable_space(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    scratch_disk = mock.MagicMock()
+    scratch_disk.mount_point = '/scratch'
+    server_vm.scratch_disks = [scratch_disk]
+    gib = 1024**3
+    # 350 GiB usable (100 GiB used + 250 GiB avail, excluding ext4 reserved)
+    # -> 99% target (346.5 GiB) needs 246.5 GiB pad (< 250 GiB avail).
+    used_bytes = 100 * gib
+    avail_bytes = 250 * gib
+    expected_pad_bytes = int(246.5 * gib)
+    server_vm.RemoteCommand.side_effect = [
+        ('', ''),
+        (f'Used Avail\n{used_bytes} {avail_bytes}\n', ''),
+    ]
+    server_vm.RobustRemoteCommand.return_value = ('fio summary', '')
+
+    with flagsaver.flagsaver(lssd_occupancy_target_percent=99.0):
+      lssd_workloads_util.FillServerDisksToOccupancyIfEnabled([server_vm])
+
+    server_vm.RobustRemoteCommand.assert_called_once_with(
+        'sudo fio --ioengine=libaio --direct=1 --rw=write --bs=1M '
+        f'--iodepth=64 --randrepeat=0 --size={expected_pad_bytes} '
+        '--group_reporting --name=occupancy_pad '
+        '--filename=/scratch/lssd_occupancy_pad.bin'
+    )
+
+  @parameterized.parameters(
+      0.0, -10.0, 100.0, 105.5, float('nan'), float('inf')
+  )
+  def test_occupancy_target_percent_flag_rejects_invalid_values(
+      self, bad_value: float
+  ):
+    with self.assertRaises(flags.IllegalFlagValueError):
+      with flagsaver.flagsaver(lssd_occupancy_target_percent=bad_value):
+        pass
+
+  @flagsaver.flagsaver(
+      lssd_workload_precondition_disk=False,
+      lssd_occupancy_target_percent=80.0,
+      cassandra_compaction_strategy='UnifiedCompactionStrategy',
+      cassandra_create_snapshot=True,
+  )
+  def test_prepare_fills_occupancy_after_compaction_and_before_snapshot(self):
+    spec, server_vms, _ = self._CreateBenchmarkSpec()
+    self._StubPrepareCollaborators()
+    events = []
+    lock = threading.Lock()
+    self.enter_context(
+        mock.patch.object(
+            cassandra_stress_benchmark,
+            'WaitForCompactionTasks',
+            autospec=True,
+            spec_set=True,
+            side_effect=lambda vms: events.append(
+                ('wait_compaction', len(vms))
+            ),
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            lssd_workloads_util,
+            '_FillDiskToOccupancy',
+            autospec=True,
+            spec_set=True,
+            side_effect=lambda vm, target_percent: events.append(
+                ('fill_occupancy', vm.name, target_percent)
+            ),
+        )
+    )
+
+    def record_snapshot(vm, compaction_strategy='SizeTieredCompactionStrategy'):
+      with lock:
+        events.append(('snapshot', vm.name, compaction_strategy))
+
+    self.enter_context(
+        mock.patch.object(
+            cassandra,
+            'CreateSnapshot',
+            autospec=True,
+            spec_set=True,
+            side_effect=record_snapshot,
+        )
+    )
+
+    cassandra_stress_lssd_benchmark.Prepare(spec)
+
+    self.assertEqual(events[0], ('wait_compaction', 2))
+    fill_indices = [
+        i for i, e in enumerate(events) if e[0] == 'fill_occupancy'
+    ]
+    snap_indices = [i for i, e in enumerate(events) if e[0] == 'snapshot']
+    self.assertLen(fill_indices, 2)
+    self.assertLen(snap_indices, 2)
+    self.assertLess(max(fill_indices), min(snap_indices))
+    self.assertCountEqual(
+        [events[i] for i in fill_indices],
+        [
+            ('fill_occupancy', 'server-0', 80.0),
+            ('fill_occupancy', 'server-1', 80.0),
+        ],
+    )
+    self.assertCountEqual(
+        [events[i] for i in snap_indices],
+        [
+            ('snapshot', 'server-0', 'UnifiedCompactionStrategy'),
+            ('snapshot', 'server-1', 'UnifiedCompactionStrategy'),
+        ],
+    )
+    self.assertLen(server_vms, 2)
+
+  @flagsaver.flagsaver(lssd_occupancy_target_percent=80.0)
+  def test_run_exposes_occupancy_target_metadata_and_cleanup_removes_pad(self):
+    spec, server_vms, _ = self._CreateBenchmarkSpec()
+    for vm in server_vms:
+      scratch_disk = mock.MagicMock()
+      scratch_disk.mount_point = '/scratch'
+      vm.scratch_disks = [scratch_disk]
+    fake_sample = mock.MagicMock()
+    fake_sample.metadata = {}
+    self.enter_context(
+        mock.patch.object(
+            cassandra_stress_benchmark,
+            'Run',
+            autospec=True,
+            spec_set=True,
+            return_value=[fake_sample],
+        )
+    )
+    self.enter_context(
+        mock.patch.object(cassandra, 'Stop', autospec=True, spec_set=True)
+    )
+    self.enter_context(
+        mock.patch.object(cassandra, 'CleanNode', autospec=True, spec_set=True)
+    )
+
+    samples = cassandra_stress_lssd_benchmark.Run(spec)
+    self.assertEqual(samples[0].metadata['lssd_occupancy_target_percent'], 80.0)
+
+    cassandra_stress_lssd_benchmark.Cleanup(spec)
+    for vm in server_vms:
+      vm.RemoteCommand.assert_called_once_with(
+          'sudo rm -f /scratch/lssd_occupancy_pad.bin', ignore_failure=True
+      )
+
+  @flagsaver.flagsaver(
+      cassandra_yaml_template_path='cassandra/cassandra-lssd.yaml.j2',
+      cassandra_commitlog_sync='batch',
+      cassandra_trickle_fsync_interval='1024KiB',
+  )
+  def test_configure_renders_batch_commitlog_sync_without_period(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    rendered_files = {}
+
+    def capture_render(template_path, remote_path, context):
+      rendered_files[remote_path] = _render_jinja_file(template_path, context)
+
+    server_vm.RenderTemplate.side_effect = capture_render
+
+    cassandra.Configure(
+        server_vm,
+        [server_vm],
+        custom_cassandra_conf={'concurrent_reads': 32, 'concurrent_writes': 64},
+    )
+
+    parsed_yaml = yaml.safe_load(rendered_files['~/cassandra.yaml'])
+    self.assertEqual(parsed_yaml['commitlog_sync'], 'batch')
+    self.assertNotIn('commitlog_sync_period', parsed_yaml)
+    self.assertNotIn('commitlog_sync_group_window', parsed_yaml)
+    self.assertEqual(parsed_yaml['trickle_fsync_interval'], '1024KiB')
+
+  @flagsaver.flagsaver(
+      cassandra_yaml_template_path='cassandra/cassandra-lssd.yaml.j2',
+      cassandra_commitlog_sync='group',
+      cassandra_commitlog_sync_group_window='5ms',
+  )
+  def test_configure_renders_group_commitlog_sync_window_only(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    rendered_files = {}
+
+    def capture_render(template_path, remote_path, context):
+      rendered_files[remote_path] = _render_jinja_file(template_path, context)
+
+    server_vm.RenderTemplate.side_effect = capture_render
+
+    cassandra.Configure(
+        server_vm,
+        [server_vm],
+        custom_cassandra_conf={'concurrent_reads': 32, 'concurrent_writes': 64},
+    )
+
+    parsed_yaml = yaml.safe_load(rendered_files['~/cassandra.yaml'])
+    self.assertEqual(parsed_yaml['commitlog_sync'], 'group')
+    self.assertEqual(parsed_yaml['commitlog_sync_group_window'], '5ms')
+    self.assertNotIn('commitlog_sync_period', parsed_yaml)
+
+  @flagsaver.flagsaver(
+      cassandra_commitlog_sync='group',
+      cassandra_commitlog_sync_group_window='5ms',
+      cassandra_trickle_fsync_interval='2048KiB',
+  )
+  def test_generate_metadata_includes_write_sync_flags_when_configured(self):
+    spec, server_vms, client_vm = self._CreateBenchmarkSpec()
+    metadata = cassandra_stress_benchmark.GenerateMetadataFromFlags(
+        spec, server_vms, [client_vm]
+    )
+    self.assertEqual(metadata['commitlog_sync'], 'group')
+    self.assertEqual(metadata['commitlog_sync_group_window'], '5ms')
+    self.assertNotIn('commitlog_sync_period', metadata)
+    self.assertEqual(metadata['trickle_fsync_interval'], '2048KiB')
+
+  @flagsaver.flagsaver(
+      cassandra_commitlog_sync='periodic',
+      cassandra_commitlog_sync_period='500ms',
+  )
+  def test_generate_metadata_includes_periodic_commitlog_sync_period(self):
+    spec, server_vms, client_vm = self._CreateBenchmarkSpec()
+    metadata = cassandra_stress_benchmark.GenerateMetadataFromFlags(
+        spec, server_vms, [client_vm]
+    )
+    self.assertEqual(metadata['commitlog_sync_period'], '500ms')
+    self.assertNotIn('commitlog_sync_group_window', metadata)
+
+  @flagsaver.flagsaver(
+      cassandra_commitlog_sync='batch',
+      cassandra_trickle_fsync_interval='2048KiB',
+  )
+  def test_configure_renders_write_sync_flags_in_default_cassandra_yaml(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    rendered_files = {}
+
+    def capture_render(template_path, remote_path, context):
+      rendered_files[remote_path] = _render_jinja_file(template_path, context)
+
+    server_vm.RenderTemplate.side_effect = capture_render
+
+    cassandra.Configure(
+        server_vm,
+        [server_vm],
+        custom_cassandra_conf={'concurrent_reads': 32, 'concurrent_writes': 64},
+    )
+
+    parsed_yaml = yaml.safe_load(rendered_files['~/cassandra.yaml'])
+    self.assertEqual(parsed_yaml['commitlog_sync'], 'batch')
+    self.assertNotIn('commitlog_sync_period', parsed_yaml)
+    self.assertNotIn('commitlog_sync_group_window', parsed_yaml)
+    self.assertEqual(parsed_yaml['trickle_fsync_interval'], '2048KiB')
+
+  @parameterized.parameters(
+      ('cassandra_commitlog_sync_period', '0ms'),
+      ('cassandra_commitlog_sync_period', '100'),
+      ('cassandra_commitlog_sync_group_window', '0ms'),
+      ('cassandra_commitlog_sync_group_window', '2h'),
+      ('cassandra_trickle_fsync_interval', '0KiB'),
+      ('cassandra_trickle_fsync_interval', '10MB'),
+  )
+  def test_write_sync_flags_reject_invalid_values(
+      self, flag_name: str, bad_value: str
+  ):
+    with self.assertRaises(flags.IllegalFlagValueError):
+      with flagsaver.flagsaver(**{flag_name: bad_value}):
+        pass
+
+  def test_create_snapshot_ucs_uses_lower_compaction_headroom_multiplier(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    # 140 GiB dataset + 180 GiB free (>= 175 GiB for UCS 1.25x, < 280 GiB
+    # for STCS 2x).
+    server_vm.RemoteCommand.return_value = (
+        f'{140 * gib}\t/scratch/cassandra/data/keyspace1\nAvail\n{180 * gib}\n',
+        '',
+    )
+
+    cassandra.CreateSnapshot(
+        server_vm, compaction_strategy='UnifiedCompactionStrategy'
+    )
+
+    nodetool = f'{cassandra.CASSANDRA_DIR}/bin/nodetool'
+    server_vm.RobustRemoteCommand.assert_called_once_with(
+        f'{nodetool} snapshot -t pkb_clean -- keyspace1'
+    )
+
+  def test_create_snapshot_ucs_fails_fast_below_2_25x_total_capacity(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    # 140 GiB dataset + 170 GiB free (< 175 GiB required for UCS 1.25x).
+    server_vm.RemoteCommand.return_value = (
+        f'{140 * gib}\t/scratch/cassandra/data/keyspace1\nAvail\n{170 * gib}\n',
+        '',
+    )
+
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        r'dataset is 140\.0 GiB.*175\.0 GiB free \(>= 2\.25x',
+    ):
+      cassandra.CreateSnapshot(
+          server_vm, compaction_strategy='UnifiedCompactionStrategy'
+      )
+
+    server_vm.RobustRemoteCommand.assert_not_called()
+
+  def test_measure_keyspace_and_disk_usage_parses_du_and_df_output(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    server_vm.RemoteCommand.return_value = (
+        f'{30 * gib}\t/scratch/cassandra/data/keyspace1\n'
+        f'Used Avail\n{35 * gib} {65 * gib}\n',
+        '',
+    )
+
+    dataset_bytes, used_bytes, avail_bytes = (
+        cassandra.MeasureKeyspaceAndDiskUsage(server_vm)
+    )
+
+    self.assertEqual(dataset_bytes, 30 * gib)
+    self.assertEqual(used_bytes, 35 * gib)
+    self.assertEqual(avail_bytes, 65 * gib)
+
+  def test_measure_keyspace_and_disk_usage_raises_on_malformed_output(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    server_vm.RemoteCommand.return_value = ('unexpected output\n', '')
+
+    with self.assertRaises(errors.Benchmarks.PrepareException):
+      cassandra.MeasureKeyspaceAndDiskUsage(server_vm)
+
+  def test_validate_disk_headroom_rejects_stcs_exceeding_compaction_headroom(
+      self,
+  ):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    # 100 GiB usable, 30 GiB dataset, 80% occupancy -> 20 GiB free < 30 GiB
+    # (1.0x required for STCS compaction without snapshot).
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        r'dataset is 30\.0 GiB.*after 80\.0% occupancy padding is 20\.0 GiB.*'
+        r'SizeTieredCompactionStrategy requires at least 30\.0 GiB free'
+        r' \(1x dataset\)',
+    ):
+      cassandra.ValidateDiskHeadroom(
+          server_vm,
+          dataset_bytes=30 * gib,
+          used_bytes=30 * gib,
+          usable_bytes=100 * gib,
+          compaction_strategy='SizeTieredCompactionStrategy',
+          include_snapshot=False,
+          target_occupancy_percent=80.0,
+      )
+
+  def test_validate_disk_headroom_allows_ucs_within_compaction_headroom(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    # Same 100 GiB usable, 30 GiB dataset, 80% occupancy -> 20 GiB free >=
+    # 7.5 GiB (0.25x required for UCS compaction without snapshot).
+    cassandra.ValidateDiskHeadroom(
+        server_vm,
+        dataset_bytes=30 * gib,
+        used_bytes=30 * gib,
+        usable_bytes=100 * gib,
+        compaction_strategy='UnifiedCompactionStrategy',
+        include_snapshot=False,
+        target_occupancy_percent=80.0,
+    )
+
+  def test_validate_disk_headroom_rejects_ucs_with_snapshot_when_tight(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    gib = 1024**3
+    # 350 GiB usable, 129 GiB dataset, 80% occupancy -> 70 GiB free < 161.2 GiB
+    # (1.25x required for UCS + snapshot).
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        r'estimated dataset is 129\.0 GiB.*after 80\.0% occupancy padding is'
+        r' 70\.0 GiB.*UnifiedCompactionStrategy \+ snapshot requires at least'
+        r' 161\.2 GiB free \(1\.25x dataset\)',
+    ):
+      cassandra.ValidateDiskHeadroom(
+          server_vm,
+          dataset_bytes=129 * gib,
+          used_bytes=130 * gib,
+          usable_bytes=350 * gib,
+          compaction_strategy='UnifiedCompactionStrategy',
+          include_snapshot=True,
+          target_occupancy_percent=80.0,
+          is_estimate=True,
+      )
+
+  @flagsaver.flagsaver(
+      lssd_workload_precondition_disk=False,
+      lssd_occupancy_target_percent=80.0,
+      cassandra_compaction_strategy='SizeTieredCompactionStrategy',
+      cassandra_create_snapshot=False,
+      cassandra_stress_command='mixed',
+      cassandra_stress_num_keys=100_000_000,
+  )
+  def test_prepare_fails_fast_on_pre_preload_probe_before_full_preload(self):
+    spec, _, _ = self._CreateBenchmarkSpec()
+    gib = 1024**3
+    # 10k sample keys -> 3 MiB on disk -> extrapolates to ~30 GiB for 100M keys
+    # on a 100 GiB usable disk; with 80% occupancy (20 GiB free), STCS needs
+    # 30 GiB free and must fail before full preload starts.
+    self._StubPrepareCollaborators(
+        measure_return_value=(3 * 1024**2, 5 * 1024**2, 100 * gib - 5 * 1024**2)
+    )
+    mock_preload = self.enter_context(
+        mock.patch.object(
+            cassandra_stress_benchmark,
+            'PreloadCassandraServer',
+            autospec=True,
+            spec_set=True,
+        )
+    )
+    mock_fill = self.enter_context(
+        mock.patch.object(
+            lssd_workloads_util,
+            '_FillDiskToOccupancy',
+            autospec=True,
+            spec_set=True,
+        )
+    )
+
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException, r'estimated dataset'
+    ):
+      cassandra_stress_lssd_benchmark.Prepare(spec)
+
+    mock_preload.assert_not_called()
+    mock_fill.assert_not_called()
+
+  @flagsaver.flagsaver(
+      lssd_workload_precondition_disk=False,
+      lssd_occupancy_target_percent=80.0,
+      cassandra_compaction_strategy='SizeTieredCompactionStrategy',
+      cassandra_create_snapshot=True,
+      cassandra_stress_preload_num_keys=5_000,
+  )
+  def test_prepare_fails_fast_on_post_preload_check_before_occupancy_pad(self):
+    spec, _, _ = self._CreateBenchmarkSpec()
+    gib = 1024**3
+    # Preload <= 10k skips the probe, then post-preload exact check sees 30 GiB
+    # dataset on a 100 GiB usable disk with 80% pad + snapshot (needs 60 GiB).
+    self._StubPrepareCollaborators(
+        measure_return_value=(30 * gib, 30 * gib, 70 * gib)
+    )
+    mock_fill = self.enter_context(
+        mock.patch.object(
+            lssd_workloads_util,
+            '_FillDiskToOccupancy',
+            autospec=True,
+            spec_set=True,
+        )
+    )
+    mock_snapshot = self.enter_context(
+        mock.patch.object(
+            cassandra, 'CreateSnapshot', autospec=True, spec_set=True
+        )
+    )
+
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        r'Insufficient disk headroom.*SizeTieredCompactionStrategy \+ snapshot',
+    ):
+      cassandra_stress_lssd_benchmark.Prepare(spec)
+
+    mock_fill.assert_not_called()
+    mock_snapshot.assert_not_called()
 
 
 if __name__ == '__main__':

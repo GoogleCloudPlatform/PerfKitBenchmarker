@@ -31,8 +31,12 @@ row_cache_save_period: 0s
 counter_cache_size:
 counter_cache_save_period: 7200s
 saved_caches_directory: {{data_path}}/saved_caches
-commitlog_sync: periodic
-commitlog_sync_period: 10000ms
+commitlog_sync: {{ commitlog_sync }}
+{%- if commitlog_sync == 'periodic' %}
+commitlog_sync_period: {{ commitlog_sync_period }}
+{%- elif commitlog_sync == 'group' %}
+commitlog_sync_group_window: {{ commitlog_sync_group_window }}
+{%- endif %}
 commitlog_segment_size: 32MiB
 commitlog_total_space_in_mb: 4096
 seed_provider:
@@ -47,7 +51,7 @@ memtable_allocation_type: heap_buffers
 index_summary_capacity:
 index_summary_resize_interval: 60m
 trickle_fsync: true
-trickle_fsync_interval: 10240KiB
+trickle_fsync_interval: {{ trickle_fsync_interval }}
 storage_port: 7000
 ssl_storage_port: 7001
 listen_address: {{ip_address}}

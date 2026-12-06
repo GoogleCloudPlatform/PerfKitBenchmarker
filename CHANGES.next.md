@@ -782,3 +782,7 @@
 -   Add `--specjbb_gc_type` (`default`, `parallel`, `g1`, `zgc`) and
     `--specjbb_always_pretouch` to `specjbb2015`, and terminate leftover
     `specjbb2015.jar` Java processes before and after `Run()`.
+-   Add `--lssd_occupancy_target_percent` to pad Local SSDs to a target
+    occupancy after preload, expose Cassandra CommitLog sync and
+    `trickle_fsync_interval` flags, and scale snapshot disk-headroom checks by
+    compaction strategy.

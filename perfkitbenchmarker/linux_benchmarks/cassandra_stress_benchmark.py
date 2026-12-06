@@ -566,6 +566,18 @@ def GenerateMetadataFromFlags(benchmark_spec, cassandra_vms, client_vms):
     metadata['disk_access_mode'] = cassandra.CASSANDRA_DISK_ACCESS_MODE.value
   if cassandra.CASSANDRA_JVM_HEAP_SIZE.value:
     metadata['jvm_heap_size'] = cassandra.CASSANDRA_JVM_HEAP_SIZE.value
+  metadata['commitlog_sync'] = cassandra.CASSANDRA_COMMITLOG_SYNC.value
+  if cassandra.CASSANDRA_COMMITLOG_SYNC.value == 'periodic':
+    metadata['commitlog_sync_period'] = (
+        cassandra.CASSANDRA_COMMITLOG_SYNC_PERIOD.value
+    )
+  elif cassandra.CASSANDRA_COMMITLOG_SYNC.value == 'group':
+    metadata['commitlog_sync_group_window'] = (
+        cassandra.CASSANDRA_COMMITLOG_SYNC_GROUP_WINDOW.value
+    )
+  metadata['trickle_fsync_interval'] = (
+      cassandra.CASSANDRA_TRICKLE_FSYNC_INTERVAL.value
+  )
   if CASSANDRA_RECONFIGURE_ON_RUN.value:
     metadata['reconfigure_on_run'] = True
   if CASSANDRA_CREATE_SNAPSHOT.value:
@@ -584,6 +596,18 @@ def GenerateMetadataFromFlags(benchmark_spec, cassandra_vms, client_vms):
   return metadata
 
 
+def GetPreloadCommand() -> str:
+  """Returns the `cassandra-stress` command used to preload keys."""
+  if (
+      FLAGS.cassandra_stress_command == 'read'
+      or FLAGS.cassandra_stress_command == 'mixed'
+  ):
+    return 'write'
+  if FLAGS.cassandra_stress_command == 'counter_read':
+    return 'counter_write'
+  return FLAGS.cassandra_stress_command
+
+
 def PreloadCassandraServer(cassandra_vms, client_vms, metadata):
   """Preload cassandra cluster if necessary.
 
@@ -592,15 +616,7 @@ def PreloadCassandraServer(cassandra_vms, client_vms, metadata):
     client_vms: client vms that run cassandra-stress.
     metadata: dict. Contains metadata for this benchmark.
   """
-  if (
-      FLAGS.cassandra_stress_command == 'read'
-      or FLAGS.cassandra_stress_command == 'mixed'
-  ):
-    cassandra_stress_command = 'write'
-  elif FLAGS.cassandra_stress_command == 'counter_read':
-    cassandra_stress_command = 'counter_write'
-  else:
-    cassandra_stress_command = FLAGS.cassandra_stress_command
+  cassandra_stress_command = GetPreloadCommand()
   logging.info(
       'Preloading cassandra database with %s %s operations.',
       metadata['num_preload_keys'],
@@ -628,12 +644,15 @@ def ParseVmGroups(vm_dict):
   return cassandra_vms, client_vms
 
 
-def Prepare(benchmark_spec):
-  """Install Cassandra and Java on target vms.
+def InitializeCluster(benchmark_spec):
+  """Installs, configures, and starts Cassandra, then creates the keyspace.
 
   Args:
     benchmark_spec: The benchmark specification. Contains all data that is
       required to run the benchmark.
+
+  Returns:
+    Tuple of `(cassandra_vms, client_vms, metadata)`.
   """
   vm_dict = benchmark_spec.vm_groups
   cassandra_vms, client_vms = ParseVmGroups(vm_dict)
@@ -672,18 +691,24 @@ def Prepare(benchmark_spec):
       compaction_strategy=CASSANDRA_COMPACTION_STRATEGY.value,
   )
   _ApplyCompactionSettings(cassandra_vms)
+  return cassandra_vms, client_vms, metadata
+
+
+def PreloadAndWait(cassandra_vms, client_vms, metadata) -> None:
+  """Preloads Cassandra and waits for pending compaction tasks to finish."""
   PreloadCassandraServer(cassandra_vms, client_vms, metadata)
   WaitForCompactionTasks(cassandra_vms)
-  if CASSANDRA_CREATE_SNAPSHOT.value:
-    # Snapshot SSTables are hardlinks whose disk space is not reclaimed by
-    # compaction during subsequent `Run()` trials; `CreateSnapshot` verifies
-    # >= 3x dataset total disk capacity (1x hardlinked snapshot + 1x compacted
-    # SSTables + 1x compaction headroom).
-    logging.info(
-        'Capturing clean post-preload snapshot across %d Cassandra server VMs.',
-        len(cassandra_vms),
-    )
-    background_tasks.RunThreaded(cassandra.CreateSnapshot, cassandra_vms)
+
+
+def Prepare(benchmark_spec):
+  """Install Cassandra and Java on target vms.
+
+  Args:
+    benchmark_spec: The benchmark specification. Contains all data that is
+      required to run the benchmark.
+  """
+  cassandra_vms, client_vms, metadata = InitializeCluster(benchmark_spec)
+  PreloadAndWait(cassandra_vms, client_vms, metadata)
 
 
 def _ApplyCompactionSettings(

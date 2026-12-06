@@ -26,6 +26,7 @@ import posixpath
 import re
 import shlex
 import time
+import types
 from typing import Any, TYPE_CHECKING
 from absl import flags
 from perfkitbenchmarker import background_tasks
@@ -74,6 +75,30 @@ CASSANDRA_JVM_HEAP_SIZE = flags.DEFINE_string(
     'JVM heap size (-Xms and -Xmx) in jvm-server.options (e.g. 8G, 16G,'
     ' 4096M). When unset, Cassandra auto-calculates heap size from system RAM.',
 )
+CASSANDRA_COMMITLOG_SYNC = flags.DEFINE_enum(
+    'cassandra_commitlog_sync',
+    'periodic',
+    ['periodic', 'batch', 'group'],
+    'CommitLog sync mode in cassandra.yaml (periodic, batch, or group).',
+)
+CASSANDRA_COMMITLOG_SYNC_PERIOD = flags.DEFINE_string(
+    'cassandra_commitlog_sync_period',
+    '10000ms',
+    'CommitLog sync period in cassandra.yaml when'
+    ' --cassandra_commitlog_sync=periodic (e.g. 10000ms, 100ms).',
+)
+CASSANDRA_COMMITLOG_SYNC_GROUP_WINDOW = flags.DEFINE_string(
+    'cassandra_commitlog_sync_group_window',
+    '2ms',
+    'CommitLog sync group window in cassandra.yaml when'
+    ' --cassandra_commitlog_sync=group (e.g. 2ms, 10ms).',
+)
+CASSANDRA_TRICKLE_FSYNC_INTERVAL = flags.DEFINE_string(
+    'cassandra_trickle_fsync_interval',
+    '10240KiB',
+    'Interval between background SSTable fsyncs in cassandra.yaml (e.g.'
+    ' 10240KiB, 1024KiB).',
+)
 CASSANDRA_KEYSPACE_TEMPLATE = (
     'cassandra/create-keyspace-cassandra-stress.cql.j2'
 )
@@ -97,14 +122,21 @@ CLEAN_SNAPSHOT_TAG = 'pkb_clean'
 DEFAULT_KEYSPACE = 'keyspace1'
 HINTS_DIR = posixpath.join(CASSANDRA_DIR, 'data', 'hints')
 _SAFE_SNAPSHOT_TOKEN_RE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
-# Cassandra snapshots create hardlinks under `snapshots/<tag>/`, so original
-# preloaded SSTable blocks are never reclaimed when background compaction merges
-# SSTables during write-heavy `Run()` trials. Total disk size must therefore be
-# at least 3x the preloaded dataset size: 1x pinned hardlinked snapshot SSTables
-# + 1x active/compacted SSTables + 1x temporary compaction headroom (i.e. >= 2x
-# dataset free space remaining on disk right after preload completes).
-MIN_SNAPSHOT_FREE_SPACE_MULTIPLIER = 2
+# Compaction requires free disk headroom beyond the live dataset: STCS can
+# temporarily duplicate up to 1.0x dataset during major compactions, whereas
+# UCS and LCS bound temporary overhead to ~0.25x. When snapshots are enabled,
+# hardlinks pin the original 1.0x SSTables so peak free-space demand adds 1.0x
+# (2.0x free for STCS, 1.25x free for UCS/LCS).
+DEFAULT_COMPACTION_HEADROOM_MULTIPLIER = 1.0
+COMPACTION_HEADROOM_MULTIPLIERS = types.MappingProxyType({
+    'SizeTieredCompactionStrategy': 1.0,
+    'LeveledCompactionStrategy': 0.25,
+    'UnifiedCompactionStrategy': 0.25,
+})
+MIN_SNAPSHOT_FREE_SPACE_MULTIPLIER = 2.0
 _GIB = 1024**3
+_DURATION_RE = re.compile(r'[1-9]\d*(ms|s|m)')
+_DATA_STORAGE_RE = re.compile(r'[1-9]\d*(KiB|MiB|GiB|B)')
 
 
 class _CassandraDaemonStillRunningError(errors.Error):
@@ -114,6 +146,21 @@ class _CassandraDaemonStillRunningError(errors.Error):
 @flags.validator('cassandra_jvm_heap_size')
 def _ValidateJvmHeapSize(value):
   return value is None or bool(re.fullmatch(r'[1-9]\d*[MGmg]', value))
+
+
+@flags.validator('cassandra_commitlog_sync_period')
+def _ValidateCommitlogSyncPeriod(value: str) -> bool:
+  return bool(_DURATION_RE.fullmatch(value))
+
+
+@flags.validator('cassandra_commitlog_sync_group_window')
+def _ValidateCommitlogSyncGroupWindow(value: str) -> bool:
+  return bool(_DURATION_RE.fullmatch(value))
+
+
+@flags.validator('cassandra_trickle_fsync_interval')
+def _ValidateTrickleFsyncInterval(value: str) -> bool:
+  return bool(_DATA_STORAGE_RE.fullmatch(value))
 
 
 def _ClearJvmHeap(
@@ -237,6 +284,12 @@ def _RenderConfigFiles(
       'row_cache_size': CASSANDRA_ROW_CACHE_SIZE.value,
       'key_cache_size': CASSANDRA_KEY_CACHE_SIZE.value,
       'disk_access_mode': CASSANDRA_DISK_ACCESS_MODE.value,
+      'commitlog_sync': CASSANDRA_COMMITLOG_SYNC.value,
+      'commitlog_sync_period': CASSANDRA_COMMITLOG_SYNC_PERIOD.value,
+      'commitlog_sync_group_window': (
+          CASSANDRA_COMMITLOG_SYNC_GROUP_WINDOW.value
+      ),
+      'trickle_fsync_interval': CASSANDRA_TRICKLE_FSYNC_INTERVAL.value,
   }
   context.update(custom_cassandra_conf)
   logging.info('cassandra yaml context: %s', context)
@@ -546,23 +599,151 @@ def _ValidateSnapshotToken(value: str, field_name: str) -> None:
     raise ValueError(f'Invalid Cassandra {field_name}: {value!r}')
 
 
+def GetRequiredFreeSpaceMultiplier(
+    compaction_strategy: str,
+    include_snapshot: bool,
+) -> float:
+  """Returns required free-space multiple of dataset size for compaction."""
+  compaction_multiplier = COMPACTION_HEADROOM_MULTIPLIERS.get(
+      compaction_strategy, DEFAULT_COMPACTION_HEADROOM_MULTIPLIER
+  )
+  return (
+      1.0 + compaction_multiplier if include_snapshot else compaction_multiplier
+  )
+
+
+def FlushKeyspace(
+    vm: 'linux_virtual_machine.BaseLinuxVirtualMachine',
+    keyspace: str = DEFAULT_KEYSPACE,
+) -> None:
+  """Flushes memtables for `keyspace` to SSTables on `vm`."""
+  _ValidateSnapshotToken(keyspace, 'keyspace')
+  nodetool = shlex.quote(GetNodetoolPath())
+  vm.RobustRemoteCommand(f'{nodetool} flush {shlex.quote(keyspace)}')
+
+
+def MeasureKeyspaceAndDiskUsage(
+    vm: 'linux_virtual_machine.BaseLinuxVirtualMachine',
+    keyspace: str = DEFAULT_KEYSPACE,
+) -> tuple[int, int, int]:
+  """Returns `(dataset_bytes, used_bytes, avail_bytes)` for `keyspace` on `vm`.
+
+  Args:
+    vm: Running Cassandra server VM.
+    keyspace: Keyspace directory under `<scratch>/cassandra/data/`.
+
+  Returns:
+    Tuple of `(dataset_bytes, used_bytes, avail_bytes)` in bytes.
+
+  Raises:
+    errors.Benchmarks.PrepareException: If `du`/`df` output cannot be parsed.
+  """
+  _ValidateSnapshotToken(keyspace, 'keyspace')
+  keyspace_dir = posixpath.join(
+      vm.GetScratchDir(), 'cassandra', 'data', keyspace
+  )
+  quoted_dir = shlex.quote(keyspace_dir)
+  stdout, _ = vm.RemoteCommand(
+      f'du -sb {quoted_dir} && df -B1 --output=used,avail {quoted_dir}'
+  )
+  lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+  if len(lines) < 3:
+    raise errors.Benchmarks.PrepareException(
+        f'Unable to determine disk usage for {keyspace_dir} on {vm.name}:'
+        f' {stdout!r}'
+    )
+  df_fields = lines[-1].split()
+  if len(df_fields) != 2:
+    raise errors.Benchmarks.PrepareException(
+        f'Unexpected df output for {keyspace_dir} on {vm.name}: {stdout!r}'
+    )
+  try:
+    dataset_bytes = int(lines[0].split()[0])
+    used_bytes, avail_bytes = (int(field) for field in df_fields)
+  except ValueError as err:
+    raise errors.Benchmarks.PrepareException(
+        f'Non-integer disk usage output for {keyspace_dir} on {vm.name}:'
+        f' {stdout!r}'
+    ) from err
+  return dataset_bytes, used_bytes, avail_bytes
+
+
+def ValidateDiskHeadroom(
+    vm: 'linux_virtual_machine.BaseLinuxVirtualMachine',
+    dataset_bytes: int,
+    used_bytes: int,
+    usable_bytes: int,
+    compaction_strategy: str,
+    include_snapshot: bool,
+    target_occupancy_percent: float | None = None,
+    is_estimate: bool = False,
+) -> None:
+  """Verifies projected free disk space covers compaction and snapshot headroom.
+
+  Args:
+    vm: Cassandra server VM being validated.
+    dataset_bytes: Live (or estimated) keyspace dataset size in bytes.
+    used_bytes: Projected used filesystem bytes before any occupancy pad file.
+    usable_bytes: Total non-root usable filesystem capacity (`used + avail`).
+    compaction_strategy: Active Cassandra compaction strategy class name.
+    include_snapshot: Whether a post-preload hardlink snapshot will be taken.
+    target_occupancy_percent: Optional post-preload occupancy pad target `%`.
+    is_estimate: True when `dataset_bytes` is extrapolated from a small probe.
+
+  Raises:
+    errors.Benchmarks.PrepareException: Projected free space after preload and
+      optional occupancy padding is below compaction/snapshot requirements.
+  """
+  projected_used_bytes = used_bytes
+  if target_occupancy_percent is not None:
+    target_bytes = int(usable_bytes * (target_occupancy_percent / 100.0))
+    projected_used_bytes = max(projected_used_bytes, target_bytes)
+  projected_free_bytes = usable_bytes - projected_used_bytes
+  multiplier = GetRequiredFreeSpaceMultiplier(
+      compaction_strategy, include_snapshot=include_snapshot
+  )
+  required_free_bytes = int(multiplier * dataset_bytes)
+  if projected_free_bytes < required_free_bytes:
+    label = 'estimated dataset' if is_estimate else 'dataset'
+    occupancy_desc = (
+        f' after {target_occupancy_percent:.1f}% occupancy padding'
+        if target_occupancy_percent is not None
+        else ''
+    )
+    snapshot_desc = ' + snapshot' if include_snapshot else ''
+    raise errors.Benchmarks.PrepareException(
+        f'Insufficient disk headroom on {vm.name}: {label} is'
+        f' {dataset_bytes / _GIB:.1f} GiB, projected free space'
+        f'{occupancy_desc} is {projected_free_bytes / _GIB:.1f} GiB, but'
+        f' {compaction_strategy}{snapshot_desc} requires at least'
+        f' {required_free_bytes / _GIB:.1f} GiB free ({multiplier:g}x dataset).'
+        ' Use UnifiedCompactionStrategy, lower'
+        ' --lssd_occupancy_target_percent, disable --cassandra_create_snapshot,'
+        ' or reduce --cassandra_stress_preload_num_keys.'
+    )
+
+
 def _CheckSnapshotDiskHeadroom(
     vm: 'linux_virtual_machine.BaseLinuxVirtualMachine',
     keyspace_dir: str,
+    min_free_space_multiplier: float,
 ) -> None:
-  """Ensures free disk space is >= 2x dataset (`>= 3x` total capacity).
+  """Ensures free disk space covers pinned snapshot and compaction headroom.
 
   Because hardlinked snapshot SSTables prevent compaction from reclaiming
   original data blocks during subsequent write-heavy `Run()` trials, peak disk
-  usage reaches ~3x dataset size (1x pinned snapshot + 1x compacted SSTables +
-  1x compaction headroom).
+  usage reaches `1 + min_free_space_multiplier` times dataset size (e.g. `3x`
+  under STCS or `2.25x` under UCS/LCS).
 
   Args:
     vm: Running Cassandra server VM.
     keyspace_dir: Path to the keyspace data directory on `vm`.
+    min_free_space_multiplier: Required ratio of available free bytes to
+      preloaded dataset bytes.
 
   Raises:
-    errors.Benchmarks.PrepareException: Free space is below 2x dataset size.
+    errors.Benchmarks.PrepareException: Free space is below the required
+      multiple of dataset size.
   """
   quoted_dir = shlex.quote(keyspace_dir)
   stdout, _ = vm.RemoteCommand(
@@ -576,16 +757,17 @@ def _CheckSnapshotDiskHeadroom(
     )
   dataset_bytes = int(lines[0].split()[0])
   avail_bytes = int(lines[-1])
-  required_free_bytes = MIN_SNAPSHOT_FREE_SPACE_MULTIPLIER * dataset_bytes
+  required_free_bytes = int(min_free_space_multiplier * dataset_bytes)
   if avail_bytes < required_free_bytes:
     raise errors.Benchmarks.PrepareException(
         f'Insufficient disk space on {vm.name} ({keyspace_dir}) for Cassandra'
         f' snapshot: dataset is {dataset_bytes / _GIB:.1f} GiB, available free'
         f' space is {avail_bytes / _GIB:.1f} GiB, but at least'
-        f' {required_free_bytes / _GIB:.1f} GiB free (>= 3x dataset total'
-        ' capacity) is required because snapshot hardlinks prevent compaction'
-        ' from reclaiming preloaded SSTable blocks. Increase disk size or'
-        ' reduce --cassandra_stress_preload_num_keys.'
+        f' {required_free_bytes / _GIB:.1f} GiB free (>='
+        f' {min_free_space_multiplier + 1:g}x dataset total capacity) is'
+        ' required because snapshot hardlinks prevent compaction from'
+        ' reclaiming preloaded SSTable blocks. Increase disk size or reduce'
+        ' --cassandra_stress_preload_num_keys.'
     )
 
 
@@ -593,23 +775,31 @@ def CreateSnapshot(
     vm: 'linux_virtual_machine.BaseLinuxVirtualMachine',
     snapshot_tag: str = CLEAN_SNAPSHOT_TAG,
     keyspace: str = DEFAULT_KEYSPACE,
+    compaction_strategy: str = 'SizeTieredCompactionStrategy',
 ) -> None:
   """Flushes memtables and captures a hardlink snapshot of `keyspace` on `vm`.
 
-  Verifies >= 3x dataset total disk capacity (1x hardlinked snapshot + 1x
-  compacted SSTables + 1x compaction headroom) before creating the snapshot.
+  Verifies free disk space headroom for `compaction_strategy` before creating
+  the hardlink snapshot.
 
   Args:
     vm: Running Cassandra server VM.
     snapshot_tag: Snapshot directory name created under `snapshots/`.
     keyspace: Keyspace whose tables should be snapshotted.
+    compaction_strategy: Cassandra compaction strategy class name used to size
+      required compaction headroom.
   """
   _ValidateSnapshotToken(snapshot_tag, 'snapshot_tag')
   _ValidateSnapshotToken(keyspace, 'keyspace')
   keyspace_dir = posixpath.join(
       vm.GetScratchDir(), 'cassandra', 'data', keyspace
   )
-  _CheckSnapshotDiskHeadroom(vm, keyspace_dir)
+  free_space_multiplier = GetRequiredFreeSpaceMultiplier(
+      compaction_strategy, include_snapshot=True
+  )
+  _CheckSnapshotDiskHeadroom(
+      vm, keyspace_dir, min_free_space_multiplier=free_space_multiplier
+  )
   nodetool = shlex.quote(GetNodetoolPath())
   quoted_tag = shlex.quote(snapshot_tag)
   quoted_keyspace = shlex.quote(keyspace)
