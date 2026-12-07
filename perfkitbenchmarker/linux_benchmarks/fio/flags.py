@@ -267,3 +267,10 @@ FIO_PREFILL_TYPE = flags.DEFINE_enum(
     ['only_sequential', 'sequential_and_random'],
     'Type of prefill to use.',
 )
+FIO_NORANDOMMAP = flags.DEFINE_bool(
+    'fio_norandommap',
+    False,
+    'If True, pass norandommap=1 to fio to disable its per-job random-map'
+    ' bitmap (recommended for large striped arrays to avoid OOM/heap'
+    ' corruption).',
+)

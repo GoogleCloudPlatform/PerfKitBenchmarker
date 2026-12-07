@@ -37,6 +37,7 @@ fio_max_iops:
     fio_fill_size: 100%
     fio_fill_block_size: 128k
     fio_runtime: 120
+    fio_norandommap: true
 """
 IODEPTH = 256
 NUMJOBS = [4, 8, 16, 32, 64, 128, 150, 200, 220, 240, 256]
@@ -105,11 +106,7 @@ def Run(spec: benchmark_spec.BenchmarkSpec) -> list[sample.Sample]:
           f'rand_4k_{fio_flags.FIO_OPERATION_TYPE.value}_100%_iodepth-{IODEPTH}_numjobs-{numjobs}_rwmixread-{fio_flags.FIO_RW_MIX_READ.value}'
       )
     fio_scenarios.append(scenario)
-  benchmark_params = {
-      # Disable fio's per-job random-map bitmap to avoid OOM/heap corruption on
-      # large striped arrays (e.g. 335 TB on d3en.12xlarge).
-      'norandommap': 1,
-  }
+  benchmark_params = {}
   job_file_str = utils.GenerateJobFile(
       vm.scratch_disks,
       fio_scenarios,

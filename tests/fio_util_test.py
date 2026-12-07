@@ -76,6 +76,17 @@ class FioUtitTest(pkb_common_test_case.PkbCommonTestCase):
     expected_job_file = '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\nramp_time=120\ntime_based\ndo_verify=0\nverify_fatal=0\ngroup_reporting=1\nrandrepeat=0\nnorandommap=0\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1.0]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/tmp/disk/path\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1.1]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/tmp/disk/path'
     self.assertMultiLineEqual(expected_job_file, generated_job_file)
 
+  @flagsaver.flagsaver(fio_runtime=30, fio_norandommap=True)
+  def testJobRenderingWithNoRandomMap(self):
+    generated_job_file = utils.GenerateJobFile(
+        self.disks,
+        ['rand_4k_read_100%_iodepth-1_numjobs-1'],
+        {},
+        'fio-parent.job',
+    )
+    expected_job_file = '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\nramp_time=120\ntime_based\ndo_verify=0\nverify_fatal=0\ngroup_reporting=1\nrandrepeat=0\nnorandommap=1\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1'
+    self.assertMultiLineEqual(expected_job_file, generated_job_file)
+
 
 if __name__ == '__main__':
   unittest.main()

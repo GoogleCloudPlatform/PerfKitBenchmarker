@@ -146,6 +146,7 @@ def GenerateJobFile(
       fio_run_parallel_jobs_on_disks=fio_flags.FIO_RUN_PARALLEL_JOBS_ON_DISKS.value,
       scenarios=scenarios,
       direct=int(fio_flags.DIRECT_IO.value),
+      norandommap=int(fio_flags.FIO_NORANDOMMAP.value),
       disks_list=disks_list,
       nr_files=fio_flags.FIO_NR_FILES.value,
       filename=filename,
