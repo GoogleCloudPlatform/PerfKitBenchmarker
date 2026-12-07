@@ -334,11 +334,11 @@ class AzureSqlManagedInstanceTestCase(pkb_common_test_case.PkbCommonTestCase):
                 'data': [
                     {
                         'timeStamp': '2025-11-26T10:00:00Z',
-                        'average': 1024 * 1024 * 10.0,
+                        'average': 1024.0 * 10.0,
                     },
                     {
                         'timeStamp': '2025-11-26T10:01:00Z',
-                        'average': 1024 * 1024 * 20.0,
+                        'average': 1024.0 * 20.0,
                     },
                 ]
             }]
@@ -349,6 +349,28 @@ class AzureSqlManagedInstanceTestCase(pkb_common_test_case.PkbCommonTestCase):
             vm_util,
             'IssueRetryableCommand',
             return_value=(json.dumps(mock_response), ''),
+        )
+    )
+    dmv_stdout = '\n'.join([
+        '---',
+        (
+            'IO_ROW,2025-11-26T10:00:00Z,1.000000000000000e+003,'
+            '1.000000000000000e+001,2.000000000000000e+001   '
+        ),
+        (
+            'IO_ROW,2025-11-26T10:01:00Z,3.000000000000000e+003,'
+            '2.000000000000000e+001,4.000000000000000e+001   '
+        ),
+        '',
+    ])
+    mock_query_tools = mock.Mock()
+    mock_query_tools.IssueSqlCommand.return_value = (dmv_stdout, '')
+    self.enter_context(
+        mock.patch.object(
+            type(self.instance),
+            'client_vms_query_tools',
+            new_callable=mock.PropertyMock,
+            return_value=[mock_query_tools],
         )
     )
     self.enter_context(
@@ -373,16 +395,68 @@ class AzureSqlManagedInstanceTestCase(pkb_common_test_case.PkbCommonTestCase):
           ],
           sample_names,
       )
-    with self.subTest(name='throughput_conversion'):
+    with self.subTest(name='azure_monitor_only_gauges'):
+      self.assertEqual(mock_issue_cmd.call_count, 2)
+      called_metrics = [
+          call.args[0][call.args[0].index('--metric') + 1]
+          for call in mock_issue_cmd.call_args_list
+      ]
+      self.assertEqual(
+          called_metrics, ['avg_cpu_percent', 'storage_space_used_mb']
+      )
+    with self.subTest(name='dmv_query'):
+      mock_query_tools.IssueSqlCommand.assert_called_once()
+      sql_query = mock_query_tools.IssueSqlCommand.call_args.args[0]
+      expected_start_utc = start_time.astimezone(
+          datetime.timezone.utc
+      ).strftime('%Y-%m-%dT%H:%M:%S')
+      expected_end_utc = end_time.astimezone(datetime.timezone.utc).strftime(
+          '%Y-%m-%dT%H:%M:%S'
+      )
+      self.assertIn('sys.server_resource_stats', sql_query)
+      self.assertIn(f"end_time >= '{expected_start_utc}'", sql_query)
+      self.assertIn(f"end_time <= '{expected_end_utc}'", sql_query)
+      self.assertEqual(
+          mock_query_tools.IssueSqlCommand.call_args.kwargs['database_name'],
+          'master',
+      )
+    with self.subTest(name='io_values_and_metadata'):
+      iops = next(s for s in samples if s.metric == 'disk_iops_max')
       read_tp = next(
           s for s in samples if s.metric == 'disk_read_throughput_average'
       )
+      write_tp = next(
+          s for s in samples if s.metric == 'disk_write_throughput_average'
+      )
+      self.assertEqual(iops.value, 3000.0)
+      self.assertEqual(iops.unit, 'iops')
       self.assertEqual(read_tp.value, 15.0)
       self.assertEqual(read_tp.unit, 'MB/s')
-    with self.subTest(name='iops_no_conversion'):
-      iops = next(s for s in samples if s.metric == 'disk_iops_max')
-      self.assertEqual(iops.value, 1024 * 1024 * 20.0)
-      self.assertEqual(iops.unit, 'iops')
+      self.assertEqual(write_tp.value, 30.0)
+      self.assertEqual(write_tp.unit, 'MB/s')
+      io_samples = [
+          s
+          for s in samples
+          if s.metric.startswith(
+              ('disk_iops', 'disk_read_throughput', 'disk_write_throughput')
+          )
+      ]
+      self.assertLen(io_samples, 12)
+      for s in io_samples:
+        self.assertEqual(
+            s.metadata.get('io_metrics_source'), 'server_resource_stats'
+        )
+    with self.subTest(name='gauge_values_and_metadata'):
+      cpu = next(s for s in samples if s.metric == 'cpu_utilization_average')
+      storage = next(
+          s for s in samples if s.metric == 'disk_bytes_used_average'
+      )
+      self.assertEqual(cpu.value, 1024.0 * 15.0)
+      self.assertEqual(cpu.unit, '%')
+      self.assertEqual(storage.value, 15.0)
+      self.assertEqual(storage.unit, 'GB')
+      self.assertNotIn('io_metrics_source', cpu.metadata)
+      self.assertNotIn('io_metrics_source', storage.metadata)
     with self.subTest(name='resource_id'):
       call_args = mock_issue_cmd.call_args[0][0]
       self.assertIn(self.instance._GetResourceId(), call_args)

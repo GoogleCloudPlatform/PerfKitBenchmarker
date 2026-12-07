@@ -13,11 +13,14 @@
 # limitations under the License.
 """Azure SQL Managed Instance provisioning and teardown."""
 
+import datetime
+import logging
 from typing import Any
 
 from absl import flags
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import relational_db
+from perfkitbenchmarker import sample
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers import azure
@@ -43,6 +46,38 @@ _DEFAULT_MEMORY_MB = 16 * 1024
 
 # Azure SQL MI instance creation is unfortunately extremely long.
 _CREATE_MANAGED_INSTANCE_TIMEOUT = 60 * 180
+
+_IO_METRICS_ROW_PREFIX = 'IO_ROW,'
+_IO_METRICS_SOURCE_METADATA = {'io_metrics_source': 'server_resource_stats'}
+
+# Aggregates 15-second rows from sys.server_resource_stats into 1-minute UTC
+# buckets, dividing by actual elapsed seconds to compute true IOPS and MB/s.
+# Uses style 2 on CONVERT(varchar(50), float, 2) for 16-digit float precision
+# and a fixed row prefix so parsing ignores sqlcmd headers and footers.
+_SERVER_RESOURCE_STATS_IO_QUERY = (
+    'SET NOCOUNT ON; '
+    'SELECT CAST(CONCAT('
+    "'IO_ROW,',"
+    'CONVERT(varchar(19), DATEADD(minute, DATEDIFF(minute, 0, end_time), 0), '
+    "126),'Z,',"
+    'CONVERT(varchar(50), '
+    'CAST(SUM(io_requests) AS float) / '
+    'NULLIF(SUM(CAST(DATEDIFF(millisecond, start_time, end_time) AS float)) / '
+    "1000.0, 0), 2),',',"
+    'CONVERT(varchar(50), '
+    'CAST(SUM(io_bytes_read) AS float) / '
+    'NULLIF(SUM(CAST(DATEDIFF(millisecond, start_time, end_time) AS float)) / '
+    "1000.0, 0) / 1048576.0, 2),',',"
+    'CONVERT(varchar(50), '
+    'CAST(SUM(io_bytes_written) AS float) / '
+    'NULLIF(SUM(CAST(DATEDIFF(millisecond, start_time, end_time) AS float)) / '
+    '1000.0, 0) / 1048576.0, 2)'
+    ') AS varchar(256)) '
+    'FROM sys.server_resource_stats '
+    "WHERE end_time >= '{start_utc}' AND end_time <= '{end_utc}' "
+    'GROUP BY DATEADD(minute, DATEDIFF(minute, 0, end_time), 0) '
+    'ORDER BY DATEADD(minute, DATEDIFF(minute, 0, end_time), 0)'
+)
 
 
 class AzureSqlManagedInstance(azure_relational_db.AzureRelationalDb):
@@ -319,20 +354,110 @@ class AzureSqlManagedInstance(azure_relational_db.AzureRelationalDb):
     )
 
   def _GetMetricsToCollect(self) -> list[relational_db.MetricSpec]:
-    """Returns a list of metrics to collect.
+    """Returns Azure Monitor gauge metrics to collect.
 
     See
     https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-sql-managedinstances-metrics
-    The IO metrics are 1-minute averages of per-second rates, so io_requests
-    maps directly to IOPS and io_bytes_* to bytes/s. SQL MI does not split IO
-    requests into reads and writes, so IOPS is reported as a single series.
+    IO metrics (disk_iops, disk_read_throughput, disk_write_throughput) are
+    collected directly from sys.server_resource_stats in CollectMetrics()
+    rather than Azure Monitor, whose 1-minute Average averages four 15-second
+    totals and one 60-second rollup sum.
     """
     # pyformat: disable
     return [
         relational_db.MetricSpec('avg_cpu_percent', 'cpu_utilization', '%', None),
-        relational_db.MetricSpec('io_requests', 'disk_iops', 'iops', None),
-        relational_db.MetricSpec('io_bytes_read', 'disk_read_throughput', 'MB/s', lambda x: x / (1024 * 1024)),
-        relational_db.MetricSpec('io_bytes_written', 'disk_write_throughput', 'MB/s', lambda x: x / (1024 * 1024)),
         relational_db.MetricSpec('storage_space_used_mb', 'disk_bytes_used', 'GB', lambda x: x / 1024),
     ]
     # pyformat: enable
+
+  def CollectMetrics(
+      self, start_time: datetime.datetime, end_time: datetime.datetime
+  ) -> list[sample.Sample]:
+    """Collects Azure Monitor gauge metrics and SQL DMV IO metrics."""
+    samples = super().CollectMetrics(start_time, end_time)
+    samples.extend(self._CollectIoMetricsFromDmv(start_time, end_time))
+    return samples
+
+  def _CollectIoMetricsFromDmv(
+      self, start_time: datetime.datetime, end_time: datetime.datetime
+  ) -> list[sample.Sample]:
+    """Collects 1-minute IO metrics directly from sys.server_resource_stats."""
+    if end_time - start_time < datetime.timedelta(minutes=1):
+      logging.warning(
+          'Not collecting DMV IO metrics since end time %s is within 1 minute'
+          ' of start time %s.',
+          end_time,
+          start_time,
+      )
+      return []
+    query_tools = self.client_vms_query_tools
+    if not query_tools:
+      logging.warning(
+          'Skipping DMV IO metrics for %s: no client VM query tools available.',
+          self.instance_id,
+      )
+      return []
+
+    start_utc = start_time.astimezone(datetime.timezone.utc).strftime(
+        '%Y-%m-%dT%H:%M:%S'
+    )
+    end_utc = end_time.astimezone(datetime.timezone.utc).strftime(
+        '%Y-%m-%dT%H:%M:%S'
+    )
+    query = _SERVER_RESOURCE_STATS_IO_QUERY.format(
+        start_utc=start_utc, end_utc=end_utc
+    )
+    try:
+      stdout, _ = query_tools[0].IssueSqlCommand(query, database_name='master')
+    except (
+        errors.VirtualMachine.RemoteCommandError,
+        errors.VmUtil.IssueCommandError,
+    ) as e:
+      logging.warning(
+          'Could not collect DMV IO metrics for instance %s: %s',
+          self.instance_id,
+          e,
+      )
+      return []
+
+    iops_points: list[tuple[datetime.datetime, float]] = []
+    read_points: list[tuple[datetime.datetime, float]] = []
+    write_points: list[tuple[datetime.datetime, float]] = []
+    for raw_line in stdout.splitlines():
+      line = raw_line.strip()
+      if not line.startswith(_IO_METRICS_ROW_PREFIX):
+        continue
+      parts = line.split(',')
+      if len(parts) != 5 or any(not p for p in parts[1:]):
+        logging.warning('Skipping malformed DMV IO metrics row: %s', line)
+        continue
+      try:
+        ts = datetime.datetime.fromisoformat(parts[1])
+        iops_points.append((ts, float(parts[2])))
+        read_points.append((ts, float(parts[3])))
+        write_points.append((ts, float(parts[4])))
+      except ValueError as e:
+        logging.warning(
+            'Skipping unparseable DMV IO metrics row %s: %s', line, e
+        )
+
+    if not iops_points:
+      logging.warning(
+          'No sys.server_resource_stats rows returned for %s (%s to %s).',
+          self.instance_id,
+          start_utc,
+          end_utc,
+      )
+      return []
+
+    io_samples: list[sample.Sample] = []
+    io_samples.extend(self._CreateSamples(iops_points, 'disk_iops', 'iops'))
+    io_samples.extend(
+        self._CreateSamples(read_points, 'disk_read_throughput', 'MB/s')
+    )
+    io_samples.extend(
+        self._CreateSamples(write_points, 'disk_write_throughput', 'MB/s')
+    )
+    for io_sample in io_samples:
+      io_sample.metadata.update(_IO_METRICS_SOURCE_METADATA)
+    return io_samples
