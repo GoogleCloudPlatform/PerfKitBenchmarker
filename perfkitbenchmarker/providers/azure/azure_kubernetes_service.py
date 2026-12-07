@@ -199,19 +199,17 @@ class AksCluster(kubernetes_cluster.KubernetesCluster):
         '--nodepool-labels',
         f'pkb_nodepool={container_cluster.DEFAULT_NODEPOOL}',
     ] + self._GetNodeFlags(self.default_nodepool)
-    use_cilium = (
-        FLAGS.azure_aks_auto_node_provisioning or self.enable_network_policy
-    )
     if self.managed_keda:
       cmd += ['--enable-keda']
-    if self.max_total_nodes > 256 or use_cilium:
+    if self.max_total_nodes > 256 or self.enable_network_policy:
       cmd += [
           '--network-plugin',
           'azure',
           '--network-plugin-mode',
           'overlay',
       ]
-    if use_cilium:
+    if self.enable_network_policy:
+      # Azure CNI Powered by Cilium requires Azure CNI Overlay.
       cmd += ['--network-dataplane', 'cilium']
     if self.max_total_nodes > 256:
       cmd += [
@@ -236,8 +234,8 @@ class AksCluster(kubernetes_cluster.KubernetesCluster):
     if self.enable_vpa:
       cmd.append('--enable-vpa')
     if FLAGS.azure_aks_auto_node_provisioning:
-      # For provision_node_pools / node_autoprovisioning benchmarks, AKS NAP
-      # requires Azure CNI Overlay with Cilium dataplane.
+      # For provision_node_pools / node_autoprovisioning benchmarks, add auto
+      # provisioning mode.
       cmd.append('--node-provisioning-mode=auto')
 
     self._RunCreateClusterCmd(cmd)

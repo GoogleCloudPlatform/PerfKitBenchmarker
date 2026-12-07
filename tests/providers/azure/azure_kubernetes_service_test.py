@@ -391,7 +391,7 @@ class AzureKubernetesServiceTest(pkb_common_test_case.PkbCommonTestCase):
             create_cmd, _ = self._CreateCmds(
                 vm_count=vm_count, enable_network_policy=cilium
             )
-          expect_overlay = cilium or nap or vm_count
+          expect_overlay = cilium or vm_count
           self.assertEqual(
               create_cmd.count('--network-plugin'), 1 if expect_overlay else 0
           )
@@ -400,10 +400,24 @@ class AzureKubernetesServiceTest(pkb_common_test_case.PkbCommonTestCase):
               1 if expect_overlay else 0,
           )
           self.assertEqual(
-              create_cmd.count('--network-dataplane'),
-              1 if (cilium or nap) else 0,
+              create_cmd.count('--network-dataplane'), 1 if cilium else 0
+          )
+          self.assertEqual(
+              create_cmd.count('--node-provisioning-mode=auto'),
+              1 if nap else 0,
           )
           self.assertEqual(create_cmd.count('--tier'), 1 if vm_count else 0)
+
+  @flagsaver.flagsaver(azure_aks_auto_node_provisioning=True)
+  def testCreateAutoNodeProvisioningDoesNotEnableCilium(self):
+    create_cmd, _ = self._CreateCmds()
+    self.assertIn('--node-provisioning-mode=auto', create_cmd)
+    self.assertNotIn('--network-plugin', create_cmd)
+    self.assertNotIn('--network-plugin-mode', create_cmd)
+    self.assertNotIn('--network-dataplane', create_cmd)
+    metadata = self.aks.GetResourceMetadata()
+    self.assertTrue(metadata['auto_node_provisioning_mode'])
+    self.assertNotIn('azure_aks_overlay_cilium', metadata)
 
   @flagsaver.flagsaver(azure_aks_standard_tier=True)
   def testMetadataWhenSet(self):
