@@ -3025,6 +3025,8 @@ class AlmaLinux10Mixin(RockyLinux10Mixin):
 
   def PrepareVMEnvironment(self):
     super().PrepareVMEnvironment()
+    if _ENABLE_RT_KERNEL.value:
+      return
     self.InstallPackages('tuned')
     self.RemoteCommand('sudo systemctl enable --now tuned')
     self.RemoteCommand('sudo tuned-adm profile hpc-compute')
