@@ -83,14 +83,15 @@ def parse_scenario(scenario_str: str) -> ScenarioSpec:
 
 
 def _get_filesystem_and_protocol(
-    cloud: str, cache_type: str, block_size_bytes: int
+    cloud: str, cache_type: str | None, block_size_bytes: int
 ) -> tuple[fsspec.AbstractFileSystem, str, str]:
   """Initializes a fresh cloud-specific fsspec filesystem per GitHub docs."""
-  common_kwargs = {
+  common_kwargs: dict[str, Any] = {
       'default_block_size': block_size_bytes,
-      'default_cache_type': cache_type,
       'skip_instance_cache': True,
   }
+  if cache_type is not None:
+    common_kwargs['default_cache_type'] = cache_type
   if cloud == 'GCP':
     import gcsfs  # pylint: disable=g-import-not-at-top
 
@@ -223,21 +224,23 @@ def run_seq_read(
     proto: str,
     args: argparse.Namespace,
     spec: ScenarioSpec,
-    cache_type: str,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], str]:
   """Runs sequential read across spec.num_files in spec.block_bytes chunks."""
   uris = _dataset_uris(proto, args.bucket, spec)
   _warm_or_clear_metadata_cache(
       fs, proto, args.bucket, spec, args.enable_metadata_cache
   )
+  resolved_cache: list[str] = []
 
   def _read_file(uri: str) -> tuple[list[float], float, int]:
     bytes_read = 0
     block_latencies_ms = []
     file_t0 = time.perf_counter()
-    with fs.open(
-        uri, 'rb', block_size=spec.block_bytes, cache_type=cache_type
-    ) as f:
+    with fs.open(uri, 'rb', block_size=spec.block_bytes) as f:
+      if not resolved_cache:
+        name = getattr(getattr(f, 'cache', None), 'name', None)
+        if name:
+          resolved_cache.append(str(name))
       while True:
         t0 = time.perf_counter()
         chunk = f.read(spec.block_bytes)
@@ -275,7 +278,12 @@ def run_seq_read(
           'value': val,
           'unit': 'ms',
       })
-  return metrics
+  resolved_cache_type = (
+      resolved_cache[0]
+      if resolved_cache
+      else getattr(fs, 'default_cache_type', None) or 'default'
+  )
+  return metrics, resolved_cache_type
 
 
 def run_rand_read(
@@ -371,7 +379,7 @@ def main() -> None:
   )
   parser.add_argument('--bucket', required=True)
   parser.add_argument('--scenario', required=True)
-  parser.add_argument('--cache_type', default='readahead')
+  parser.add_argument('--cache_type', default='default')
   parser.add_argument(
       '--enable_metadata_cache',
       type=lambda v: v.lower() == 'true',
@@ -380,7 +388,10 @@ def main() -> None:
   args = parser.parse_args()
 
   spec = parse_scenario(args.scenario)
-  cache_type = args.cache_type if spec.pattern == 'seq' else 'none'
+  if spec.pattern == 'seq':
+    cache_type = None if args.cache_type == 'default' else args.cache_type
+  else:
+    cache_type = 'none'
   fs, proto, backend_version = _get_filesystem_and_protocol(
       args.cloud, cache_type, spec.block_bytes
   )
@@ -389,12 +400,15 @@ def main() -> None:
     prepare_dataset(fs, proto, args, spec)
     return
 
+  resolved_cache_type = (
+      cache_type or getattr(fs, 'default_cache_type', None) or 'default'
+  )
   if spec.operation == 'write':
     raw_metrics = run_write(fs, proto, args, spec)
   elif spec.pattern == 'rand':
-    raw_metrics = run_rand_read(fs, proto, args, spec, cache_type)
+    raw_metrics = run_rand_read(fs, proto, args, spec, 'none')
   else:
-    raw_metrics = run_seq_read(fs, proto, args, spec, cache_type)
+    raw_metrics, resolved_cache_type = run_seq_read(fs, proto, args, spec)
   base_meta = {
       'fsspec_version': fsspec.__version__,
       'backend_version': backend_version,
@@ -405,7 +419,7 @@ def main() -> None:
       'block_size': spec.block_size_str,
       'file_size': spec.file_size_str,
       'num_files': spec.num_files,
-      'cache_type': cache_type,
+      'cache_type': resolved_cache_type,
       'enable_metadata_cache': args.enable_metadata_cache,
       'num_workers': spec.num_workers,
   }

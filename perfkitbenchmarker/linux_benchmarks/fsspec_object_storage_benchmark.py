@@ -58,9 +58,10 @@ _SCENARIOS = flags.DEFINE_list(
 )
 _CACHE_TYPE = flags.DEFINE_enum(
     'fsspec_cache_type',
-    'readahead',
-    ['adaptive', 'readahead', 'background', 'none'],
-    'fsspec cache type for sequential reads.',
+    'default',
+    ['default', 'adaptive', 'readahead', 'background', 'none'],
+    "fsspec cache type for sequential reads. 'default' uses each backend "
+    "library's out-of-the-box default without overriding cache_type.",
 )
 _PREFILL_BLOCK_SIZE = flags.DEFINE_string(
     'fsspec_prefill_block_size',
