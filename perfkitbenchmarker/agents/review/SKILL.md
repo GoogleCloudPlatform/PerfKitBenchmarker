@@ -63,6 +63,16 @@ rules. If there are no comments to add, grant approval.
     classes, prefer standalone utility/helper functions over creating new
     mixin classes or complex inheritance hierarchies unless inheritance is
     strictly necessary.
+-   **Prefer Dedicated Subclasses Over Branch-Heavy Shared Classes:** When
+    adding a new product variant or execution mode would introduce pervasive
+    `if/else` branching throughout an existing client or resource class, split
+    it into dedicated subclasses sharing a common base rather than overloading
+    one class with conditionals.
+-   **Pre-Configure Project Prerequisites; Validate in `CheckPrerequisites`:**
+    Do not mutate long-lived project-level IAM bindings or infrastructure setup
+    dynamically inside benchmark or provider code when it can be pre-configured
+    once in the target project; instead, verify required permissions or
+    resources in `CheckPrerequisites` and fail fast if missing.
 -   **Lift Shared Subclass Logic Into Base Classes:** When multiple resource or
     provider subclasses implement identical creation, configuration, or metadata
     logic, define it once in the parent class rather than duplicating it across
@@ -115,9 +125,12 @@ rules. If there are no comments to add, grant approval.
 -   **Fail on Invalid User Config; Log Adjusted Unspecified Values:** When an
     explicitly requested user configuration cannot be created (e.g., it violates
     cloud minimums or constraints), fail loudly rather than silently clamping or
-    adjusting it. When the user configuration is unspecified and provider code
-    selects or adjusts a value to satisfy service constraints, log the actual
-    adjusted configuration.
+    adjusting it. Use `absl.flags` validators (e.g.,
+    `flags.register_multi_flags_validator`) to reject incompatible flag
+    combinations at startup rather than silently overriding user settings or
+    failing late during provisioning. When the user configuration is unspecified
+    and provider code selects or adjusts a value to satisfy service constraints,
+    log the actual adjusted configuration.
 -   **No Redundant Function Parameters for Flags:** Avoid accepting function
     parameters that merely duplicate existing global flag values when the
     function can read the flag directly.
@@ -149,11 +162,13 @@ rules. If there are no comments to add, grant approval.
     service, benchmark, or suite configurations for a workload variant, inherit
     from the existing base configuration and only override parameters that
     differ from defaults and have a verified impact on the workload. Do not
-    duplicate full configuration blocks or include redundant overrides without
-    measured justification. Conversely, when an updated setting applies
-    generally across variants or clouds, prefer updating the shared default
-    configuration rather than adding per-variant overrides that increase
-    configuration complexity.
+    duplicate full configuration blocks, hardcode platform-managed VM defaults
+    (such as `boot_disk_type` or `boot_disk_size` in `BENCHMARK_CONFIG`) unless
+    the benchmark requires a specific value to run correctly, or include
+    redundant overrides without measured justification. Conversely, when an
+    updated setting applies generally across variants or clouds, prefer updating
+    the shared default configuration rather than adding per-variant overrides
+    that increase configuration complexity.
 
 ## 3. Check for Duplicate Work
 
@@ -286,12 +301,27 @@ rather than diverging unless there is a strong reason to differ:
 -   **No Optional Arguments Unless Omitted by a Call Site:** Only use optional
     arguments (e.g., `| None = None` or default parameter values) when they are
     actually omitted by at least one call site.
--   **No Real Values in `third_party` Code or Tests:** Do not hardcode real or
-    production values (such as real hostnames, workspace IDs, project IDs, or
-    resource identifiers) in `third_party` code or unit tests; use dummy
-    placeholder values (e.g., `https://adb-1234.1.azuredatabricks.net` or
-    `mock-token`) instead. Real values are only acceptable in internal `artemis`
-    GCL configurations, never in `third_party`.
+-   **No Real Values or Hardcoded Credentials in `third_party` Code or Tests:**
+    Do not hardcode real or production values (such as real hostnames,
+    workspace IDs, project IDs, or resource identifiers) in `third_party` code
+    or unit tests; use dummy placeholder values (e.g.,
+    `https://adb-1234.1.azuredatabricks.net` or `mock-token`) instead. Real
+    values are never acceptable in `third_party`. Similarly, never hardcode
+    static passwords in runtime benchmark or resource code; generate ephemeral
+    per-run credentials using existing utilities (e.g.,
+    `db_util.GenerateRandomDbPassword()`).
+-   **Prefer Future-Proof Rules and Legacy Allowlists Over Hardcoded Modern
+    Lists:** Avoid hardcoding allowlists of modern machine families or specific
+    software versions that require manual updates on every new release. Prefer
+    general parsing or invert the list to enumerate legacy exceptions (e.g.,
+    `SCSI_PD_MACHINE_FAMILIES` instead of listing every NVMe family), and link
+    the authoritative documentation (or use `LINT.IfChange`/`LINT.ThenChange`
+    when mirroring another file in the repo) as the source of truth.
+-   **Group Parallel Per-Entity State into a Dataclass:** When tracking
+    multiple parallel attributes or collections for the same entity (e.g.,
+    separate sets or dicts for installed state, hostnames, and credentials per
+    VM), group them into a single dataclass instead of maintaining synchronized
+    parallel fields.
 -   **Keep Inline Remote Shell Commands Simple:** Avoid embedding multi-line
     bash loops, conditionals, counting logic, or long `&&`-chained scripts
     inside Python strings passed to `RemoteCommand`. Handle iteration, counting,
