@@ -69,7 +69,9 @@ _PGADAPTER_JVM_ARGS = flags.DEFINE_string(
 )
 _PGADAPTER_MAX_SESSIONS: int = 5000
 _DATABASE_DIALECT: str = 'POSTGRESQL'
-_BACKUP_RETENTION_PERIOD: str = '365d'
+# Spanner caps imported backup expiration at 397d after the snapshot timestamp;
+# 1d is sufficient for ephemeral benchmark clusters.
+_BACKUP_RETENTION_PERIOD: str = '1d'
 _ADMIN_USERNAME: str = 'admin'
 _SPANNER_GRPC_PORT: int = 15000
 _SPANNER_POD_WAIT_TIMEOUT_SEC: int = 1200

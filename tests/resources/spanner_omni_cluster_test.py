@@ -834,6 +834,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     )
     self.assertIn('backups import', cli_commands[1])
     self.assertIn('desc-456', cli_commands[1])
+    self.assertIn('--retention-period=1d', cli_commands[1])
     self.assertIn('backups describe restored-backup', cli_commands[2])
     self.assertIn('databases restore', cli_commands[3])
     self.assertIn('databases describe benchbase', cli_commands[4])
