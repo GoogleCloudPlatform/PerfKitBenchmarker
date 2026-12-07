@@ -49,7 +49,6 @@ edw_conversational_analytics_benchmark:
     gcloud_scopes: cloud-platform
   edw_service:
     type: bigquery
-    cluster_identifier: _cluster_id_
     endpoint: cluster.endpoint
     db: _database_name_
     user: _username_
