@@ -9,6 +9,7 @@ from google.cloud import monitoring_v3
 from google.cloud.monitoring_v3 import types
 from perfkitbenchmarker import errors
 from perfkitbenchmarker.providers.gcp import gcp_alloy_db
+from perfkitbenchmarker.providers.gcp import util
 from tests import pkb_common_test_case
 
 FLAGS = flags.FLAGS
@@ -345,6 +346,130 @@ class GcpAlloyDbTest(pkb_common_test_case.PkbCommonTestCase):
           mock.call('SELECT perfsnap.snap();', ignore_failure=True),
           mock.call('SELECT perfsnap.report(1, 2);', ignore_failure=True),
       ])
+
+  def _CreateExpressDb(self, high_availability: bool = False):
+    test_spec = inspect.cleandoc(f"""
+    provision_relational_db:
+      relational_db:
+        engine: alloydb-postgresql
+        engine_version: '18'
+        high_availability: {str(high_availability).lower()}
+        db_spec:
+          GCP:
+            machine_type: db-n1-standard-16
+            zone: us-central1-f
+        db_disk_spec:
+          GCP:
+            disk_size: 128
+            disk_type: pd-ssd
+      vm_groups:
+        clients:
+          vm_spec:
+            GCP:
+              machine_type: n1-standard-4
+              zone: us-central1-f
+    """)
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
+        yaml_string=test_spec, benchmark_name='provision_relational_db'
+    )
+    spec.ConstructRelationalDb()
+    db = spec.relational_db
+    db.client_vm = mock.Mock()  # pyrefly: ignore[missing-attribute]
+    db.client_vm.network.network_resource.name = 'network_name'  # pyrefly: ignore[missing-attribute]
+    return db
+
+  def testExpressCreateSuccess(self):
+    with flagsaver.flagsaver(alloydb_express_configuration=True):
+      db = self._CreateExpressDb()
+      self.mock_cmd.Issue.side_effect = [
+          ('', '', 0),  # clusters create
+          ('', '', 0),  # instances create
+          (
+              (
+                  '{"networkInfo": {"publicDnsName":'
+                  ' "abc.us-west1.alloydb.s.cloud.goog"}}'
+              ),
+              '',
+              0,
+          ),  # instances describe
+      ]
+
+      db._Create()  # pyrefly: ignore[missing-attribute]
+
+      self.assertEqual(self.mock_get_cmd.call_count, 3)
+      cluster_cmd = self.mock_get_cmd.call_args_list[0][0][0]
+      instance_cmd = self.mock_get_cmd.call_args_list[1][0][0]
+
+      self.assertIn('clusters', cluster_cmd)
+      self.assertIn('create', cluster_cmd)
+      self.assertIn('--enable-express', cluster_cmd)
+      self.assertIn('--database-version=POSTGRES_18', cluster_cmd)
+      self.assertFalse(any(arg.startswith('--network=') for arg in cluster_cmd))
+      self.assertFalse(
+          any(
+              arg.startswith('--allocated-ip-range-name=')
+              for arg in cluster_cmd
+          )
+      )
+      self.assertNotIn('--enable-continuous-backup', cluster_cmd)
+      self.assertNotIn('--no-enable-continuous-backup', cluster_cmd)
+
+      self.assertIn('instances', instance_cmd)
+      self.assertIn('create', instance_cmd)
+      self.assertIn('--cpu-count=1', instance_cmd)
+      self.assertIn('--instance-type=PRIMARY', instance_cmd)
+      self.assertIn('--availability-type=ZONAL', instance_cmd)
+      self.assertIn('--enable-public-dns', instance_cmd)
+      self.assertNotIn('--async', instance_cmd)
+      self.assertEqual(
+          db.endpoint,  # pyrefly: ignore[missing-attribute]
+          'abc.us-west1.alloydb.s.cloud.goog',
+      )
+
+  def testExpressCreateDependenciesSkipsPsa(self):
+    with flagsaver.flagsaver(alloydb_express_configuration=True):
+      db = self._CreateExpressDb()
+      with mock.patch.object(
+          util, 'SetupPrivateServicesAccess'
+      ) as mock_setup_psa:
+        db._CreateDependencies()  # pyrefly: ignore[missing-attribute]
+        mock_setup_psa.assert_not_called()
+
+  def testExpressResourceMetadata(self):
+    with flagsaver.flagsaver(alloydb_express_configuration=True):
+      db = self._CreateExpressDb()
+      metadata = db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
+
+      self.assertEqual(db.spec.db_spec.machine_type, 'alloydb_express')  # pyrefly: ignore[missing-attribute]
+      self.assertEqual(metadata['machine_type'], 'alloydb_express')
+      self.assertTrue(metadata['alloydb_express_configuration'])
+
+  def testExpressInvalidWithExplicitMachineType(self):
+    FLAGS['db_machine_type'].parse('c4a-highmem-2-lssd')
+    with flagsaver.flagsaver(alloydb_express_configuration=True):
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue,
+          'Machine type cannot be specified',
+      ):
+        self._CreateExpressDb()
+
+  def testExpressInvalidWithHighAvailability(self):
+    with flagsaver.flagsaver(alloydb_express_configuration=True):
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue,
+          'High availability is not supported',
+      ):
+        self._CreateExpressDb(high_availability=True)
+
+  def testExpressInvalidWithReadPool(self):
+    with flagsaver.flagsaver(
+        alloydb_express_configuration=True, alloydb_read_pool_node_count=1
+    ):
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue,
+          'Read pool instances are not supported',
+      ):
+        self._CreateExpressDb()
 
 
 if __name__ == '__main__':

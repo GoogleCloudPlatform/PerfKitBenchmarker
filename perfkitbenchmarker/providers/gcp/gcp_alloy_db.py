@@ -69,6 +69,12 @@ _READ_POOL_NODE_COUNT = flags.DEFINE_integer(
     upper_bound=20,
 )
 
+_EXPRESS_CONFIGURATION = flags.DEFINE_bool(
+    'alloydb_express_configuration',
+    False,
+    'Set to true to enable AlloyDB Express configuration.',
+)
+
 ALLOYDB_DATABASE_VERSION_MAPPING = {
     '14': 'POSTGRES_14',
     '15': 'POSTGRES_15',
@@ -106,6 +112,24 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     self.enable_columnar_engine_recommendation = (
         _ENABLE_COLUMNAR_RECOMMENDATION.value
     )
+    self.express_configuration = _EXPRESS_CONFIGURATION.value
+    if self.express_configuration:
+      if FLAGS['db_machine_type'].present:
+        raise errors.Config.InvalidValue(
+            'Machine type cannot be specified when using AlloyDB express '
+            'configuration.'
+        )
+      if self.spec.high_availability:
+        raise errors.Config.InvalidValue(
+            'High availability is not supported when using AlloyDB express '
+            'configuration.'
+        )
+      if _READ_POOL_NODE_COUNT.value:
+        raise errors.Config.InvalidValue(
+            'Read pool instances are not supported when using AlloyDB express '
+            'configuration.'
+        )
+      self.spec.db_spec.machine_type = 'alloydb_express'
     self._start_snap_id = None
 
   @staticmethod
@@ -199,9 +223,13 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
             _ENABLE_AUTO_COLUMNARIZATION.value
         ),
     })
+    if self.express_configuration:
+      metadata['alloydb_express_configuration'] = True
     return metadata
 
   def _CreateDependencies(self):
+    if self.express_configuration:
+      return
     util.SetupPrivateServicesAccess(
         self.client_vm.network.network_resource.name, self.project
     )
@@ -213,45 +241,69 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     database_version_string = self._GetEngineVersionString(
         self.spec.engine_version
     )
-    cmd_string = [
-        'clusters',
-        'create',
-        self.cluster_id,
-        f'--password={self.spec.database_password}',
-        f'--network={self.client_vm.network.network_resource.name}',
-        '--allocated-ip-range-name=google-service-range',
-        f'--database-version={database_version_string}',
-    ]
+    if self.express_configuration:
+      cmd_string = [
+          'clusters',
+          'create',
+          self.cluster_id,
+          f'--password={self.spec.database_password}',
+          f'--database-version={database_version_string}',
+          '--enable-express',
+      ]
+      self._IssueAlloyDbCreateCommand(cmd_string)
 
-    # Continuous backup is not enabled by default when using gcloud
-    if self.spec.backup_enabled:
-      cmd_string.append('--enable-continuous-backup')
-      cmd_string.append('--continuous-backup-recovery-window-days=1')
+      machine_shape_param = '--cpu-count=1'
+      cmd_string = [
+          'instances',
+          'create',
+          self.instance_id,
+          f'--cluster={self.cluster_id}',
+          machine_shape_param,
+          '--instance-type=PRIMARY',
+          '--availability-type=ZONAL',
+          '--enable-public-dns',
+      ]
+      self._IssueAlloyDbCreateCommand(cmd_string)
     else:
-      cmd_string.append('--no-enable-continuous-backup')
+      cmd_string = [
+          'clusters',
+          'create',
+          self.cluster_id,
+          f'--password={self.spec.database_password}',
+          f'--network={self.client_vm.network.network_resource.name}',
+          '--allocated-ip-range-name=google-service-range',
+          f'--database-version={database_version_string}',
+      ]
 
-    self._IssueAlloyDbCreateCommand(cmd_string)
+      # Continuous backup is not enabled by default when using gcloud
+      if self.spec.backup_enabled:
+        cmd_string.append('--enable-continuous-backup')
+        cmd_string.append('--continuous-backup-recovery-window-days=1')
+      else:
+        cmd_string.append('--no-enable-continuous-backup')
 
-    if self.spec.db_spec.machine_type is not None:
-      machine_shape_param = f'--machine-type={self.spec.db_spec.machine_type}'
-    else:
-      # Default machine family is n2 if only CPU count is specified.
-      machine_shape_param = f'--cpu-count={self.spec.db_spec.cpus}'
+      self._IssueAlloyDbCreateCommand(cmd_string)
 
-    # Create a primary instance
-    cmd_string = [
-        'instances',
-        'create',
-        self.instance_id,
-        '--cluster=%s' % self.cluster_id,
-        machine_shape_param,
-        '--instance-type=PRIMARY',
-    ]
-    if self.spec.high_availability:
-      cmd_string.append('--availability-type=REGIONAL')
-    else:
-      cmd_string.append('--availability-type=ZONAL')
-    self._IssueAlloyDbCreateCommand(cmd_string)
+      if self.spec.db_spec.machine_type is not None:
+        machine_shape_param = f'--machine-type={self.spec.db_spec.machine_type}'
+      else:
+        # Default machine family is n2 if only CPU count is specified.
+        machine_shape_param = f'--cpu-count={self.spec.db_spec.cpus}'
+
+      # Create a primary instance
+      cmd_string = [
+          'instances',
+          'create',
+          self.instance_id,
+          '--cluster=%s' % self.cluster_id,
+          machine_shape_param,
+          '--instance-type=PRIMARY',
+      ]
+      if self.spec.high_availability:
+        cmd_string.append('--availability-type=REGIONAL')
+      else:
+        cmd_string.append('--availability-type=ZONAL')
+      self._IssueAlloyDbCreateCommand(cmd_string)
 
     cmd_string = [
         'instances',
@@ -264,6 +316,11 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     cmd = self._GetAlloyDbCommand(cmd_string)
     stdout, _, _ = cmd.Issue()
     json_output = json.loads(stdout)
+    if self.express_configuration:
+      self.endpoint = json_output.get('networkInfo', {}).get(
+          'publicDnsName', ''
+      ) or json_output.get('ipAddress', '')
+      return
     self.endpoint = json_output['ipAddress']
 
     if _READ_POOL_NODE_COUNT.value:
