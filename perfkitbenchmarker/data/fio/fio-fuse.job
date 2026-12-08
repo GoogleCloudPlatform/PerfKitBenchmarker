@@ -16,8 +16,14 @@ filename={{filename}}
 {%- endif %}
 filename_format=fill-device.$jobnum.$filenum
 allow_file_create=0
-file_service_type=random
+file_service_type={{file_service_type}}
 nr_files={{nr_files}}
+{%- if openfiles is not none %}
+openfiles={{openfiles}}
+{%- endif %}
+{%- if number_ios is not none %}
+number_ios={{number_ios}}
+{%- endif %}
 do_verify=0
 verify_fatal=0
 group_reporting=1

@@ -87,6 +87,45 @@ class FioUtitTest(pkb_common_test_case.PkbCommonTestCase):
     expected_job_file = '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\nramp_time=120\ntime_based\ndo_verify=0\nverify_fatal=0\ngroup_reporting=1\nrandrepeat=0\nnorandommap=1\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1'
     self.assertMultiLineEqual(expected_job_file, generated_job_file)
 
+  def testFuseJobRendering(self):
+    cases = [
+        (
+            'defaults',
+            {},
+            ['file_service_type=random'],
+            ['openfiles=', 'number_ios='],
+        ),
+        (
+            'openfiles_and_number_ios',
+            {
+                'fio_openfiles': 1,
+                'fio_number_ios': 10000,
+                'fio_file_service_type': 'sequential',
+            },
+            ['file_service_type=sequential', 'openfiles=1', 'number_ios=10000'],
+            [],
+        ),
+        (
+            'without_openfiles',
+            {'fio_number_ios': 10000, 'fio_file_service_type': 'roundrobin'},
+            ['file_service_type=roundrobin', 'number_ios=10000'],
+            ['openfiles='],
+        ),
+    ]
+    for name, flag_overrides, expected_lines, absent_lines in cases:
+      with self.subTest(name), flagsaver.flagsaver(**flag_overrides):
+        job = utils.GenerateJobFile(
+            self.disks,
+            ['rand_4k_read_100%_iodepth-1_numjobs-1'],
+            {},
+            'fio-fuse.job',
+        )
+        lines = job.splitlines()
+        for line in expected_lines:
+          self.assertIn(line, lines)
+        for prefix in absent_lines:
+          self.assertNotIn(prefix, job)
+
 
 if __name__ == '__main__':
   unittest.main()

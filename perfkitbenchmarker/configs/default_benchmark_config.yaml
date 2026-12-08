@@ -661,6 +661,10 @@ fio_object_storage_latency_20000mb:
     fio_fill_size: 20000M
     fio_fill_block_size: 2M
     fio_nr_files: 10000
+    fio_openfiles: 1
+    fio_number_ios: 10000
+    # Use sequential with openfiles=1 so fio closes each file without -EBUSY.
+    fio_file_service_type: sequential
     fio_runtime: 0
     azure_blobfuse_mem_size_mb: 25600
 
@@ -671,6 +675,10 @@ fio_object_storage_latency_10000_10MB:
     fio_fill_size: 100000M
     fio_fill_block_size: 2M
     fio_nr_files: 10000
+    # Leave fio_openfiles unset: fio does not close partially read 10MB files.
+    fio_number_ios: 10000
+    fio_file_service_type: roundrobin
+    fio_runtime: 0
     azure_blobfuse_block_size_mb: 0.00390625  # 4KB
 
 fio_managed_lustre_latency_10000_100MB:

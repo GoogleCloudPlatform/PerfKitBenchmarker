@@ -83,6 +83,29 @@ FIO_NR_FILES = flags.DEFINE_integer(
     1,
     'The number of files to use for FIO.',
 )
+FIO_OPENFILES = flags.DEFINE_integer(
+    'fio_openfiles',
+    None,
+    (
+        'Number of files to keep open at the same time in FIO. If unset, FIO'
+        ' defaults to nrfiles.'
+    ),
+    lower_bound=1,
+)
+FIO_NUMBER_IOS = flags.DEFINE_integer(
+    'fio_number_ios',
+    None,
+    'Number of I/Os to perform before FIO exits.',
+    lower_bound=1,
+)
+FIO_FILE_SERVICE_TYPE = flags.DEFINE_string(
+    'fio_file_service_type',
+    'random',
+    (
+        'Defines how FIO selects the next file to service (for example,'
+        ' random, roundrobin, or sequential).'
+    ),
+)
 FIO_IO_DEPTHS = flag_util.DEFINE_integerlist(
     'fio_io_depths',
     flag_util.IntegerList([1]),
