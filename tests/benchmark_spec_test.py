@@ -513,5 +513,53 @@ class RedirectGlobalFlagsTestCase(pkb_common_test_case.PkbCommonTestCase):
     self.assertEqual(FLAGS.benchmark_spec_test_flag, 0)
 
 
+UNMANAGED_DPB_WITH_MASTER_GROUP_CONFIG = """
+cluster_boot:
+  dpb_service:
+    service_type: unmanaged_dpb_svc_yarn_cluster
+    worker_count: 3
+    worker_group:
+      vm_spec:
+        GCP:
+          machine_type: z4d-highmem-384-standardlssd
+      disk_spec:
+        GCP:
+          disk_type: local
+          num_striped_disks: 24
+    master_group:
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-32
+      disk_spec:
+        GCP:
+          disk_type: hyperdisk-balanced
+          disk_size: 200
+"""
+
+
+class ConstructDpbServiceTestCase(pkb_common_test_case.PkbCommonTestCase):
+
+  @flagsaver.flagsaver(
+      dpb_service_zone='us-east4-c', run_uri='fakeru', hadoop_version='3.4.3'
+  )
+  def testUnmanagedDpbHonorsExplicitMasterGroup(self):
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
+        UNMANAGED_DPB_WITH_MASTER_GROUP_CONFIG
+    )
+    spec.ConstructDpbService()
+
+    worker_spec = spec.vms_to_boot['worker_group']
+    master_spec = spec.vms_to_boot['master_group']
+    self.assertEqual(
+        worker_spec.vm_spec.machine_type, 'z4d-highmem-384-standardlssd'
+    )
+    self.assertEqual(worker_spec.vm_count, 3)
+    self.assertEqual(master_spec.vm_spec.machine_type, 'c4-standard-32')
+    self.assertEqual(master_spec.vm_spec.zone, 'us-east4-c')
+    self.assertEqual(master_spec.vm_count, 1)
+    self.assertEqual(master_spec.disk_spec.disk_type, 'hyperdisk-balanced')
+    self.assertEqual(master_spec.disk_spec.disk_size, 200)
+
+
 if __name__ == '__main__':
   unittest.main()

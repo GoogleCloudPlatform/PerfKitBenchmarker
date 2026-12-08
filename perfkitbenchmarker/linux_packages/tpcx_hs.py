@@ -38,11 +38,14 @@ folder with other TPC kits.
 
 import logging
 import posixpath
+import shlex
 
 from absl import flags
 from perfkitbenchmarker import data
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import linux_packages
+from perfkitbenchmarker.linux_packages import hadoop
+from perfkitbenchmarker.linux_packages import spark
 
 FLAGS = flags.FLAGS
 
@@ -72,9 +75,17 @@ PREPROVISIONED_DATA: dict[str, str] = {
 TPCX_HS_DIR = posixpath.join(linux_packages.INSTALL_DIR, 'tpcx_hs')
 
 # File name pattern of the MapReduce jar shipped in the TPCx-HS v2 kit
-# (TPCx-HS-Runtime-Suite/). It targets Hadoop 2/3 (YARN). The kit also ships a
-# Spark jar, but it was built for Spark 1.6 and is not supported here.
+# (TPCx-HS-Runtime-Suite/). It targets Hadoop 2/3 (YARN). The kit's prebuilt
+# Spark jar targets Spark 1.6 / Scala 2.10, so Spark 3.x runs recompile the
+# kit's unmodified TPCx-HS-SRC-Spark1.6/ sources with the Scala compiler
+# bundled in the cluster's Spark 3.x distribution via BuildSparkJar().
 JAR_PATTERN = 'TPCx-HS-master_MR2*.jar'
+SPARK_SRC_DIR_PATTERN = 'TPCx-HS-SRC-Spark*'
+SPARK_BUILT_JAR_NAME = 'TPCx-HS-master_Spark3.jar'
+# Spark binary distributions ship the Scala compiler (used by spark-shell) in
+# <SPARK_DIR>/jars, matching the Scala version Spark itself was built with.
+SCALA_COMPILER_JAR_PATTERN = 'scala-compiler*.jar'
+SCALA_COMPILER_MAIN_CLASS = 'scala.tools.nsc.Main'
 
 # Program names used by the kit for each phase. They are passed as the first
 # argument to `hadoop jar` (the jar has a program driver, like
@@ -184,6 +195,76 @@ def GetJarPath(vm) -> str:
         'Check that --tpcx_hs_kit_file points to a TPCx-HS v2 kit.'
     )
   return jar
+
+
+def BuildSparkJar(vm) -> str:
+  """Compiles the kit's unmodified Spark sources against Spark 3.x / Scala 2.12.
+
+  The stock TPCx-HS v2.0.3 kit ships TPCx-HS-master_Spark.jar compiled for
+  Spark 1.6 / Scala 2.10, which is binary-incompatible with Spark 3.x. Its
+  bundled sources under TPCx-HS-SRC/TPCx-HS-SRC-Spark1.6/ use only core RDD
+  APIs and compile cleanly against Spark 3.x + Scala 2.12. They are compiled
+  with the Scala compiler bundled in the installed Spark distribution, so the
+  jar always matches the cluster's Scala version and nothing extra is
+  downloaded.
+
+  Args:
+    vm: Leader VM where tpcx_hs, hadoop, and spark 3.x have been installed.
+
+  Returns:
+    Absolute path to the compiled Spark 3.x jar on the VM.
+
+  Raises:
+    errors.Setup.InvalidSetupError: If the kit's Spark source directory is not
+      found under TPCX_HS_DIR, or the Spark distribution does not bundle the
+      Scala compiler.
+  """
+  stdout, _ = vm.RemoteCommand(
+      f'find {TPCX_HS_DIR} -type d -name "{SPARK_SRC_DIR_PATTERN}" | sort | '
+      'head -n 1'
+  )
+  src_dir = stdout.strip()
+  if not src_dir:
+    raise errors.Setup.InvalidSetupError(
+        f'Could not find Spark sources matching {SPARK_SRC_DIR_PATTERN!r} '
+        f'under {TPCX_HS_DIR}. Check that --tpcx_hs_kit_file points to a '
+        'TPCx-HS v2 kit.'
+    )
+  spark_jars_dir = posixpath.join(spark.SPARK_DIR, 'jars')
+  quoted_spark_jars = shlex.quote(spark_jars_dir)
+  stdout, _ = vm.RemoteCommand(
+      f'find {quoted_spark_jars} -maxdepth 1 -name '
+      f'"{SCALA_COMPILER_JAR_PATTERN}" | sort | head -n 1'
+  )
+  if not stdout.strip():
+    raise errors.Setup.InvalidSetupError(
+        f'No {SCALA_COMPILER_JAR_PATTERN!r} found in {spark_jars_dir}; the '
+        'TPCx-HS Spark engine compiles the kit sources with the Scala '
+        'compiler bundled in the Spark distribution.'
+    )
+  build_dir = posixpath.join(TPCX_HS_DIR, 'spark_build')
+  output_jar = posixpath.join(TPCX_HS_DIR, SPARK_BUILT_JAR_NAME)
+  quoted_src = shlex.quote(src_dir)
+  quoted_build = shlex.quote(build_dir)
+  quoted_jar = shlex.quote(output_jar)
+  # scalac runs from Spark's own jars (-usejavacp puts its scala-library on
+  # the compile classpath); Hadoop and Spark APIs come from -cp.
+  spark_jars_glob = shlex.quote(posixpath.join(spark_jars_dir, '*'))
+  scalac = f'java -cp {spark_jars_glob} {SCALA_COMPILER_MAIN_CLASS} -usejavacp'
+  compile_cmd = (
+      'set -euo pipefail; '
+      f'rm -rf {quoted_build} && mkdir -p {quoted_build}; '
+      f'SPARK_JARS=$(echo {quoted_spark_jars}/*.jar | tr " " ":"); '
+      f'CP="$({hadoop.HADOOP_CMD} classpath):$SPARK_JARS"; '
+      f'javac -d {quoted_build} -cp "$CP" {quoted_src}/src/main/java/*.java; '
+      f'{scalac} -d {quoted_build} -cp "$CP":{quoted_build} '
+      f'{quoted_src}/src/main/scala/*.scala '
+      f'{quoted_src}/src/main/java/*.java; '
+      f'jar -cf {quoted_jar} -C {quoted_build} .; '
+      f'rm -rf {quoted_build}'
+  )
+  vm.RemoteCommand(compile_cmd)
+  return output_jar
 
 
 def ScaleFactorToRecords(scale_factor: int) -> int:

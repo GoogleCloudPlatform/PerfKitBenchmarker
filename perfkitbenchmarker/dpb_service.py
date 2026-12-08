@@ -1115,7 +1115,7 @@ class UnmanagedDpbSparkCluster(UnmanagedDpbService):
       )
     start_time = datetime.datetime.now()
     try:
-      stdout, _ = self.leader.RobustRemoteCommand(' '.join(cmd))
+      stdout, stderr = self.leader.RobustRemoteCommand(' '.join(cmd))
     except errors.VirtualMachine.RemoteCommandError as e:
       raise JobSubmissionError() from e
     end_time = datetime.datetime.now()
@@ -1123,7 +1123,11 @@ class UnmanagedDpbSparkCluster(UnmanagedDpbService):
     if job_stdout_file:
       with open(job_stdout_file, 'w') as f:
         f.write(stdout)
-    return JobResult(run_time=(end_time - start_time).total_seconds())
+    return JobResult(
+        run_time=(end_time - start_time).total_seconds(),
+        stdout=stdout,
+        stderr=stderr,
+    )
 
   def _Delete(self):
     pass

@@ -452,6 +452,24 @@ class BenchmarkSpec:
     providers.LoadProvider(dpb_service_cloud)
 
     dpb_service_type = dpb_service_spec.service_type  # pyrefly: ignore[missing-attribute]
+    if dpb_service_spec.master_group is not None:  # pyrefly: ignore[missing-attribute]
+      if dpb_service_type not in dpb_constants.UNMANAGED_SERVICES:
+        raise errors.Config.InvalidValue(
+            'dpb_service.master_group is only supported for unmanaged DPB '
+            f'clusters, not {dpb_service_type!r}.'
+        )
+      if dpb_service_spec.master_group.cloud != dpb_service_cloud:  # pyrefly: ignore[missing-attribute]
+        raise errors.Config.InvalidValue(
+            'dpb_service.master_group cloud '
+            f'({dpb_service_spec.master_group.cloud!r}) must match '  # pyrefly: ignore[missing-attribute]
+            f'worker_group cloud ({dpb_service_cloud!r}).'
+        )
+      if dpb_service_spec.master_group.vm_count != 1:  # pyrefly: ignore[missing-attribute]
+        raise errors.Config.InvalidValue(
+            'dpb_service.master_group.vm_count must be 1, got '
+            f'{dpb_service_spec.master_group.vm_count!r}.'  # pyrefly: ignore[missing-attribute]
+        )
+
     dpb_service_class = dpb_service.GetDpbServiceClass(
         dpb_service_cloud, dpb_service_type
     )
@@ -459,10 +477,7 @@ class BenchmarkSpec:
 
     # If the dpb service is un-managed, the provisioning needs to be handed
     # over to the vm creation module.
-    if dpb_service_type in [
-        dpb_constants.UNMANAGED_DPB_SVC_YARN_CLUSTER,
-        dpb_constants.UNMANAGED_SPARK_CLUSTER,
-    ]:
+    if dpb_service_type in dpb_constants.UNMANAGED_SERVICES:
       # Ensure non cluster vms are not present in the spec.
       if self.vms_to_boot:
         raise errors.Benchmarks.UnsupportedConfigError(
@@ -477,9 +492,13 @@ class BenchmarkSpec:
         self.vms_to_boot['worker_group'] = dpb_service_spec.worker_group  # pyrefly: ignore[missing-attribute]
       # else we have a single node cluster.
 
-      master_group_spec = copy.copy(base_vm_spec)
-      master_group_spec.vm_count = 1
-      master_group_spec.disk_spec = None
+      if dpb_service_spec.master_group is not None:  # pyrefly: ignore[missing-attribute]
+        master_group_spec = copy.copy(dpb_service_spec.master_group)  # pyrefly: ignore[missing-attribute]
+        master_group_spec.vm_spec.zone = self.dpb_service.dpb_service_zone  # pyrefly: ignore[missing-attribute]
+      else:
+        master_group_spec = copy.copy(base_vm_spec)
+        master_group_spec.vm_count = 1
+        master_group_spec.disk_spec = None
       self.vms_to_boot['master_group'] = master_group_spec
     self.resources.append(self.dpb_service)
 

@@ -147,6 +147,8 @@ class _DpbServiceSpec(spec.BaseSpec):
     service_type: string.  pkb_managed or dataflow,dataproc,emr, etc.
     static_dpb_service_instance: if user has pre created a container, the id
     worker_group: Vm group spec for workers.
+    master_group: Optional Vm group spec for the master VM on unmanaged
+      clusters. Defaults to None (clones worker_group).
     worker_count: the number of workers part of the dpb service
     applications: An enumerated list of applications that need to be enabled on
       the dpb service
@@ -192,6 +194,10 @@ class _DpbServiceSpec(spec.BaseSpec):
             },
         ),
         'worker_group': (vm_group_decoders.VmGroupSpecDecoder, {}),
+        'master_group': (
+            vm_group_decoders.VmGroupSpecDecoder,
+            {'default': None, 'none_ok': True},
+        ),
         'worker_count': (
             option_decoders.IntDecoder,
             {'default': dpb_constants.DEFAULT_WORKER_COUNT, 'min': 0},
@@ -323,10 +329,10 @@ class _DpbServiceSpec(spec.BaseSpec):
       )
     # TODO(saksena): Update the documentation for zones assignment
     if flag_values['zone'].present:
-      group = 'worker_group'
-      if group in config_values:
-        for cloud in config_values[group]['vm_spec']:
-          config_values[group]['vm_spec'][cloud]['zone'] = flag_values.zone[0]
+      for group in ('worker_group', 'master_group'):
+        if group in config_values and config_values[group]:
+          for cloud in config_values[group].get('vm_spec') or {}:
+            config_values[group]['vm_spec'][cloud]['zone'] = flag_values.zone[0]
 
 
 class _ExampleResourceDecoder(option_decoders.TypeVerifier):

@@ -32,3 +32,6 @@ export HADOOP_OPTIONAL_TOOLS="{{optional_tools}}"
 {% if hadoop_namenode_opts %}
 export HADOOP_NAMENODE_OPTS="{{hadoop_namenode_opts}} $HADOOP_NAMENODE_OPTS"
 {% endif %}
+{% if hadoop_datanode_opts %}
+export HDFS_DATANODE_OPTS="{{hadoop_datanode_opts}} $HDFS_DATANODE_OPTS"
+{% endif %}

@@ -480,6 +480,32 @@ sparksql_tpcds_1t_tuned_2026:
     openjdk_version: 21
     spark_version: '4.2'
 
+# TPCx-HS at SF 1 on the default 3 x n2-standard-8 workers (the minimum for
+# HDFS replication 3), one config per engine.
+dpb_tpcx_hs_mapreduce:
+  name: dpb_tpcx_hs_benchmark
+  flags:
+    hadoop_hdfs_datanode_max_transfer_threads: 8192
+    hadoop_hdfs_namenode_handler_count: 64
+    hadoop_io_file_buffer_size: 131072
+    hadoop_map_slots_per_core: 1.0
+    hadoop_mapreduce_reduce_shuffle_parallelcopies: 16
+    hadoop_mapreduce_reduce_slowstart_completedmaps: 0.05
+    hadoop_mapreduce_task_io_sort_factor: 100
+    hadoop_mapreduce_task_io_sort_mb: 512
+    hadoop_reduce_slots_per_core: 1.0
+    hadoop_version: '3.4'
+
+dpb_tpcx_hs_spark:
+  name: dpb_tpcx_hs_benchmark
+  flags:
+    dpb_tpcx_hs_engine: spark
+    # 2 tasks per worker vCPU.
+    dpb_tpcx_hs_job_properties: spark.default.parallelism=48
+    hadoop_version: '3.4'
+  dpb_service:
+    service_type: unmanaged_spark_cluster
+
 sysbench_oltp_base: &sysbench_oltp_base
   sysbench_table_size: 50000000
   sysbench_tables: 8

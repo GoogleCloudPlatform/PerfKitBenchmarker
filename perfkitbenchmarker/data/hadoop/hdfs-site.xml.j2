@@ -28,6 +28,18 @@
     <value>{{ dfs_replication }}</value>
   </property>
   {% endif %}
+  {% if dfs_datanode_max_transfer_threads is not none %}
+  <property>
+    <name>dfs.datanode.max.transfer.threads</name>
+    <value>{{ dfs_datanode_max_transfer_threads }}</value>
+  </property>
+  {% endif %}
+  {% if dfs_namenode_handler_count is not none %}
+  <property>
+    <name>dfs.namenode.handler.count</name>
+    <value>{{ dfs_namenode_handler_count }}</value>
+  </property>
+  {% endif %}
   <!-- TODO(pclay): consider dfs.client.read.shortcircuit (requires native libs) -->
   <!-- https://hadoop.apache.org/docs/current/hadoop-project-dist/hadoop-hdfs/ShortCircuitLocalReads.html -->
 </configuration>

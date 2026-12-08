@@ -555,6 +555,37 @@ class UnmanagedDpbServiceCreateTest(pkb_common_test_case.PkbCommonTestCase):
       )
       self.mock_hadoop_configure.assert_not_called()
 
+  def testUnmanagedSparkSubmitJobReturnsStdoutAndStderr(self):
+    with flagsaver.flagsaver(
+        run_uri=TEST_RUN_URI,
+        dpb_service_zone='us-central1-a',
+        spark_version='3.5.9',
+    ):
+      cluster = dpb_service.UnmanagedDpbSparkCluster(self._CreateSpec('GCP'))
+      leader_vm = mock.create_autospec(
+          virtual_machine.BaseVirtualMachine, instance=True
+      )
+      leader_vm.internal_ip = '10.0.0.1'
+      leader_vm.RobustRemoteCommand.return_value = (
+          'spark stdout output',
+          'spark stderr output',
+      )
+      cluster.leader = leader_vm
+      result = cluster.SubmitJob(
+          jarfile='/opt/pkb/tpcx_hs/TPCx-HS-master_Spark3.jar',
+          classname='HSSort',
+          job_arguments=['/in', '/out'],
+          properties={'spark.default.parallelism': '96'},
+          job_type=dpb_service.dpb_constants.SPARK_JOB_TYPE,
+      )
+
+    leader_vm.RobustRemoteCommand.assert_called_once()
+    cmd = leader_vm.RobustRemoteCommand.call_args.args[0]
+    self.assertIn('--class HSSort', cmd)
+    self.assertIn('--conf spark.default.parallelism=96', cmd)
+    self.assertEqual(result.stdout, 'spark stdout output')
+    self.assertEqual(result.stderr, 'spark stderr output')
+
 
 if __name__ == '__main__':
   unittest.main()

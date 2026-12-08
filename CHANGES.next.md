@@ -522,6 +522,12 @@
     Azure Databricks Lakebase projects.
 -   Add `--google_bigtable_user_managed` flag to support custom-named ephemeral
     Cloud Bigtable instances.
+-   Add Hadoop MapReduce/HDFS tuning flags, worker-based YARN/MapReduce memory
+    sizing, and optional `dpb_service.master_group` support for unmanaged DPB
+    clusters.
+-   Add Spark 3.x engine support (`--dpb_tpcx_hs_engine=spark`),
+    `--dpb_tpcx_hs_job_properties`, and named MapReduce/Spark configs to
+    `dpb_tpcx_hs_benchmark`, and return driver output from Dataproc `SubmitJob`.
 
 ### Bug fixes and maintenance updates:
 

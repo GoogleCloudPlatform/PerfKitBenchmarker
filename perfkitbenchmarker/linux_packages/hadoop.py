@@ -83,6 +83,85 @@ _HADOOP_NAMENODE_OPTS = flags.DEFINE_string(
     'Additional options to be passed to the HDFS NameNode.',
 )
 
+_HADOOP_DATANODE_OPTS = flags.DEFINE_string(
+    'hadoop_datanode_opts',
+    None,
+    'Additional options to be passed to the HDFS DataNode (Hadoop 3+; sets '
+    'HDFS_DATANODE_OPTS).',
+)
+
+_REDUCE_SLOWSTART_COMPLETEDMAPS = flags.DEFINE_float(
+    'hadoop_mapreduce_reduce_slowstart_completedmaps',
+    0.95,
+    'Fraction of map tasks that must complete before reduce tasks start '
+    '(mapreduce.job.reduce.slowstart.completedmaps).',
+    lower_bound=0.0,
+    upper_bound=1.0,
+)
+
+_MAPREDUCE_TASK_IO_SORT_MB = flags.DEFINE_integer(
+    'hadoop_mapreduce_task_io_sort_mb',
+    None,
+    'Total amount of buffer memory in MiB to use while sorting files '
+    '(mapreduce.task.io.sort.mb).',
+    lower_bound=1,
+    upper_bound=2047,
+)
+
+_MAPREDUCE_TASK_IO_SORT_FACTOR = flags.DEFINE_integer(
+    'hadoop_mapreduce_task_io_sort_factor',
+    None,
+    'Number of streams to merge at once while sorting files '
+    '(mapreduce.task.io.sort.factor).',
+    lower_bound=1,
+)
+
+_MAPREDUCE_REDUCE_SHUFFLE_PARALLELCOPIES = flags.DEFINE_integer(
+    'hadoop_mapreduce_reduce_shuffle_parallelcopies',
+    None,
+    'Number of parallel transfers run by reduce during the copy(shuffle) phase '
+    '(mapreduce.reduce.shuffle.parallelcopies).',
+    lower_bound=1,
+)
+
+_MAPREDUCE_MAP_OUTPUT_COMPRESS = flags.DEFINE_boolean(
+    'hadoop_mapreduce_map_output_compress',
+    None,
+    'Whether to compress map outputs before sending them over the network '
+    '(mapreduce.map.output.compress).',
+)
+
+_MAPREDUCE_MAP_OUTPUT_COMPRESS_CODEC = flags.DEFINE_string(
+    'hadoop_mapreduce_map_output_compress_codec',
+    None,
+    'Compression codec class for map outputs '
+    '(mapreduce.map.output.compress.codec), e.g. '
+    'org.apache.hadoop.io.compress.Lz4Codec. Only takes effect when '
+    '--hadoop_mapreduce_map_output_compress=true.',
+)
+
+_IO_FILE_BUFFER_SIZE = flags.DEFINE_integer(
+    'hadoop_io_file_buffer_size',
+    None,
+    'Size of buffer in bytes for use in sequence files (io.file.buffer.size).',
+    lower_bound=1,
+)
+
+_DFS_DATANODE_MAX_TRANSFER_THREADS = flags.DEFINE_integer(
+    'hadoop_hdfs_datanode_max_transfer_threads',
+    None,
+    'Maximum number of threads to use for transferring data in and out of the '
+    'DataNode (dfs.datanode.max.transfer.threads).',
+    lower_bound=1,
+)
+
+_DFS_NAMENODE_HANDLER_COUNT = flags.DEFINE_integer(
+    'hadoop_hdfs_namenode_handler_count',
+    None,
+    'Number of server threads for the NameNode (dfs.namenode.handler.count).',
+    lower_bound=1,
+)
+
 # Schedule slightly more tasks than vCPUs. This was found to be optimal for
 # sorting 240 GB using standard GCE virtual machines with sufficient disk.
 # Using a grid seach.
@@ -312,7 +391,7 @@ def _RenderConfig(
   worker = workers[0]
   num_workers = len(workers)
   worker_cores = worker.NumCpusForBenchmark()
-  yarn_memory_mb = int((vm.total_memory_kb / 1024) * memory_fraction)
+  yarn_memory_mb = int((worker.total_memory_kb / 1024) * memory_fraction)
   # Reserve 1 GB per worker for AppMaster containers.
   usable_memory_mb = yarn_memory_mb - 1024
 
@@ -382,9 +461,25 @@ def _RenderConfig(
       'dfs_data_paths': dfs_data_paths,
       'mapreduce_cluster_local_paths': mapreduce_cluster_local_paths,
       'hadoop_namenode_opts': _HADOOP_NAMENODE_OPTS.value,
+      'hadoop_datanode_opts': _HADOOP_DATANODE_OPTS.value,
       'dfs_replication': _DFS_REPLICATION_OVERRIDE.value,
       'yarn_scheduler': _YARN_SCHEDULER.value,
       'client_readahead': _CLIENT_READAHEAD_OVERRIDE.value,
+      'reduce_slowstart_completedmaps': _REDUCE_SLOWSTART_COMPLETEDMAPS.value,
+      'mapreduce_task_io_sort_mb': _MAPREDUCE_TASK_IO_SORT_MB.value,
+      'mapreduce_task_io_sort_factor': _MAPREDUCE_TASK_IO_SORT_FACTOR.value,
+      'mapreduce_reduce_shuffle_parallelcopies': (
+          _MAPREDUCE_REDUCE_SHUFFLE_PARALLELCOPIES.value
+      ),
+      'mapreduce_map_output_compress': _MAPREDUCE_MAP_OUTPUT_COMPRESS.value,
+      'mapreduce_map_output_compress_codec': (
+          _MAPREDUCE_MAP_OUTPUT_COMPRESS_CODEC.value
+      ),
+      'io_file_buffer_size': _IO_FILE_BUFFER_SIZE.value,
+      'dfs_datanode_max_transfer_threads': (
+          _DFS_DATANODE_MAX_TRANSFER_THREADS.value
+      ),
+      'dfs_namenode_handler_count': _DFS_NAMENODE_HANDLER_COUNT.value,
   }
 
   for file_name in DATA_FILES:
@@ -502,7 +597,29 @@ def ConfigureAndStart(master, workers, start_yarn=True, configure_s3=False):
 
 
 def GetHadoopData() -> dict[str, Any]:
+  """Returns Hadoop tuning flag metadata for configured non-default options."""
   metadata = {}
   if _HADOOP_NAMENODE_OPTS.value:
     metadata['hadoop_namenode_opts'] = _HADOOP_NAMENODE_OPTS.value
+  if _HADOOP_DATANODE_OPTS.value:
+    metadata['hadoop_datanode_opts'] = _HADOOP_DATANODE_OPTS.value
+  if (
+      _REDUCE_SLOWSTART_COMPLETEDMAPS.value
+      != _REDUCE_SLOWSTART_COMPLETEDMAPS.default
+  ):
+    metadata[_REDUCE_SLOWSTART_COMPLETEDMAPS.name] = (
+        _REDUCE_SLOWSTART_COMPLETEDMAPS.value
+    )
+  for flag_holder in (
+      _MAPREDUCE_TASK_IO_SORT_MB,
+      _MAPREDUCE_TASK_IO_SORT_FACTOR,
+      _MAPREDUCE_REDUCE_SHUFFLE_PARALLELCOPIES,
+      _MAPREDUCE_MAP_OUTPUT_COMPRESS,
+      _MAPREDUCE_MAP_OUTPUT_COMPRESS_CODEC,
+      _IO_FILE_BUFFER_SIZE,
+      _DFS_DATANODE_MAX_TRANSFER_THREADS,
+      _DFS_NAMENODE_HANDLER_COUNT,
+  ):
+    if flag_holder.value is not None:
+      metadata[flag_holder.name] = flag_holder.value
   return metadata

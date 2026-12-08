@@ -10,6 +10,12 @@
         <name>fs.defaultFS</name>
         <value>hdfs://{{ master_ip }}/</value>
     </property>
+    {% if io_file_buffer_size is not none %}
+    <property>
+        <name>io.file.buffer.size</name>
+        <value>{{ io_file_buffer_size }}</value>
+    </property>
+    {% endif %}
     {% if configure_s3 %}
     <!-- Configure S3A Hadoop's S3 filesystem -->
     <!-- Use s3:// scheme to be consistent with EMR -->

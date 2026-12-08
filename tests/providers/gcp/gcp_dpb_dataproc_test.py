@@ -46,6 +46,24 @@ SERVERLESS_MOCK_BATCH = """
     "stateTime": "2022-02-03T02:27:04.152374Z"
 }
 """
+CLUSTER_MOCK_JOB = """
+{
+    "status": {
+        "state": "DONE",
+        "stateStartTime": "2022-02-03T02:27:04.152374Z"
+    },
+    "statusHistory": [
+        {
+            "state": "PENDING",
+            "stateStartTime": "2022-02-03T02:24:38.810357Z"
+        },
+        {
+            "state": "RUNNING",
+            "stateStartTime": "2022-02-03T02:25:51.092538Z"
+        }
+    ]
+}
+"""
 
 FLAGS = flags.FLAGS
 
@@ -187,6 +205,37 @@ class GcpDpbDataprocTestCase(pkb_common_test_case.PkbCommonTestCase):
     with self.assertRaises(errors.Benchmarks.InsufficientCapacityCloudFailure):
       cluster._Create()
     self.assertEqual(mock_issue.call_count, 1)
+
+  @mock.patch.object(
+      vm_util,
+      'IssueCommand',
+      return_value=(
+          CLUSTER_MOCK_JOB,
+          'Waiting for job output...\nPi is roughly 3.14\n',
+          0,
+      ),
+  )
+  def testSubmitJobReturnsDriverOutput(self, mock_issue):
+    cluster = LocalGcpDpbDataproc(GetClusterSpec())
+    result = cluster.SubmitJob(
+        jarfile='gs://foo/app.jar',
+        classname='org.example.App',
+        job_arguments=['arg1'],
+        job_type='spark',
+    )
+    self.assertEqual(mock_issue.call_count, 1)
+    command_string = ' '.join(mock_issue.call_args[0][0])
+    self.assertIn('gcloud dataproc jobs submit spark', command_string)
+    self.assertIn('--class org.example.App', command_string)
+    self.assertIn('--jars gs://foo/app.jar', command_string)
+    self.assertEqual(result.run_time, 73.059836)
+    self.assertEqual(result.pending_time, 72.282181)
+    # gcloud streams the driver output to its stderr.
+    result.FetchOutput()
+    self.assertEqual(result.stdout, '')
+    self.assertEqual(
+        result.stderr, 'Waiting for job output...\nPi is roughly 3.14\n'
+    )
 
   @parameterized.named_parameters(
       dict(

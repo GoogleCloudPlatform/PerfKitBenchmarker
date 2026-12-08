@@ -465,9 +465,12 @@ class GcpDpbDataproc(GcpDpbBaseDataproc):
 
     assert pending_time and start_time and done_time
 
+    # gcloud streams the driver output (stdout and stderr) to its own stderr
+    # while waiting for the job.
     return dpb_service.JobResult(
         run_time=(done_time - start_time).total_seconds(),
         pending_time=(start_time - pending_time).total_seconds(),
+        fetch_output_fn=lambda: (None, stderr),
     )
 
   def GetJobProperties(self) -> Dict[str, str]:
