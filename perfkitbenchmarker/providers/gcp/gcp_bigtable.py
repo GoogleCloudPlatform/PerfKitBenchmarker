@@ -219,6 +219,13 @@ class BigtableSpec(non_relational_db.BaseNonRelationalDbSpec):
           'bigtable_replication_cluster must be set if '
           'bigtable_multicluster_routing is True.'
       )
+    if config_values.get('user_managed', False) and not config_values.get(
+        'name'
+    ):
+      raise errors.Config.InvalidValue(
+          'google_bigtable_instance_name must be set if '
+          'google_bigtable_user_managed is True.'
+      )
 
   @classmethod
   def _ApplyFlags(cls, config_values, flag_values) -> None:

@@ -632,6 +632,30 @@ class GcpBigtableTestCase(pkb_common_test_case.PkbCommonTestCase):
       ):
         pass
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='FlagOnly',
+          spec_yaml=_TEST_BENCHMARK_SPEC_MINIMAL,
+          parsed_flags={'google_bigtable_user_managed': 'true'},
+      ),
+      dict(
+          testcase_name='ConfigOnly',
+          spec_yaml=inspect.cleandoc("""
+              cloud_bigtable_ycsb:
+                non_relational_db:
+                  service_type: bigtable
+                  user_managed: True
+              """),
+          parsed_flags={},
+      ),
+  )
+  def testUserManagedRequiresInstanceName(self, spec_yaml, parsed_flags):
+    with flagsaver.as_parsed(**parsed_flags):
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue, 'google_bigtable_instance_name'
+      ):
+        GetTestBigtableInstance(spec=spec_yaml)
+
   def testGetClustersDescriptionRaisesOnCommandFailure(self):
     self.MockIssueCommand(
         {'bigtable clusters list': [('', 'ERROR: not found', 1)]}
