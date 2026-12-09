@@ -74,7 +74,7 @@ BQ_CA_THINKING_MODE = flags.DEFINE_enum(
 BQ_CA_CLIENT = flags.DEFINE_enum(
     'bq_ca_client',
     'bq_data_agent',
-    ['bq_data_agent', 'claude'],
+    ['bq_data_agent', 'claude', 'gemini_enterprise'],
     'The conversational analytics client to use for BigQuery.',
 )
 
@@ -84,10 +84,35 @@ BQ_CA_CLAUDE_MODEL = flags.DEFINE_string(
     'Model to use for Claude Client in Conversational Analytics benchmarking.',
 )
 
+BQ_CA_GE_PROJECT = flags.DEFINE_string(
+    'bq_ca_ge_project',
+    '',
+    'GCP project ID hosting the Gemini Enterprise app.',
+)
+
+BQ_CA_GE_ENGINE = flags.DEFINE_string(
+    'bq_ca_ge_engine',
+    '',
+    'Gemini Enterprise engine (app) ID.',
+)
+
+BQ_CA_GE_LOCATION = flags.DEFINE_string(
+    'bq_ca_ge_location',
+    'global',
+    'GCP location of the Gemini Enterprise app (e.g. global, us, eu).',
+)
+
+BQ_CA_GE_MODEL_ID = flags.DEFINE_string(
+    'bq_ca_ge_model_id',
+    '',
+    'Optional Vertex AI model ID override for Gemini Enterprise StreamAssist.',
+)
+
 BQ_CLIENT_FILE = 'bq-jdbc-simba-client-1.8-temp-labels.jar'
 BQ_PYTHON_CLIENT_FILE = 'bq_python_driver.py'
 BQ_PYTHON_CLIENT_DIR = 'edw/bigquery/clients/python'
 CLAUDE_PYTHON_DRIVER_FILE = 'claude_python_driver.py'
+GE_CA_DRIVER_FILE = 'ge_ca_driver.py'
 CLAUDE_CLIENT_SYSTEM_PROMPT = (
     'You are a helpful assistant. Use the available BigQuery MCP tools to'
     ' explore the BigQuery datasets, generate the SQL query, and run the query'
@@ -711,6 +736,82 @@ class ConversationalAnalyticsClientInterface(
     return cmd
 
 
+class GeminiEnterpriseConversationalAnalyticsClientInterface(
+    edw_service.BaseConversationalAnalyticsClientInterface,
+    PythonClientInterface,
+):
+  """Conversational Analytics Client Interface for Gemini Enterprise."""
+
+  @property
+  def fetches_results_immediately(self) -> bool:
+    return True
+
+  @property
+  def ca_client_name(self) -> str:
+    return 'gemini_enterprise'
+
+  @override
+  def GetMetadata(self) -> dict[str, str]:
+    """Return metadata attributes for the Gemini Enterprise client."""
+    metadata = super().GetMetadata()
+    metadata.update({
+        'ge_project': BQ_CA_GE_PROJECT.value,
+        'ge_engine': BQ_CA_GE_ENGINE.value,
+        'ge_location': BQ_CA_GE_LOCATION.value,
+    })
+    if BQ_CA_GE_MODEL_ID.value:
+      metadata['ge_model_id'] = BQ_CA_GE_MODEL_ID.value
+    return metadata
+
+  @override
+  def Prepare(self, package_name: str) -> None:
+    """Install google-cloud-discoveryengine and push ge_ca_driver.py."""
+    assert self.client_vm is not None
+    super().Prepare(package_name)
+
+    self.client_vm.RemoteCommand(
+        'source .venv/bin/activate && pip install google-cloud-discoveryengine'
+    )
+
+    driver_local_path = data.ResourcePath(
+        os.path.join(BQ_PYTHON_CLIENT_DIR, GE_CA_DRIVER_FILE)
+    )
+    self.client_vm.PushFile(driver_local_path, GE_CA_DRIVER_FILE)
+
+  @override
+  def _ParseConversationalAnalyticsResults(
+      self, results: dict[str, Any], query_name: str
+  ) -> tuple[float, dict[str, Any]]:
+    execution_time, metadata = super()._ParseConversationalAnalyticsResults(
+        results, query_name
+    )
+    invocation_tools = (
+        results.get('details', {})
+        .get('query_results', {})
+        .get('invocation_tools')
+    )
+    if invocation_tools:
+      metadata['invocation_tools'] = invocation_tools
+    return execution_time, metadata
+
+  @override
+  def _GetConversationalAnalyticsCommand(self, remote_query_file: str) -> str:
+    key_file = os.path.basename(FLAGS.gcp_service_account_key_file)
+    cmd = (
+        f'source .venv/bin/activate && python3 {GE_CA_DRIVER_FILE} single '
+        f'--ge_project={shlex.quote(BQ_CA_GE_PROJECT.value)} '
+        f'--ge_engine={shlex.quote(BQ_CA_GE_ENGINE.value)} '
+        f'--ge_location={shlex.quote(BQ_CA_GE_LOCATION.value)} '
+    )
+    if BQ_CA_GE_MODEL_ID.value:
+      cmd += f'--ge_model_id={shlex.quote(BQ_CA_GE_MODEL_ID.value)} '
+    cmd += (
+        f'--credentials_file={shlex.quote(key_file)} '
+        f'--print_results --query_file={shlex.quote(remote_query_file)}'
+    )
+    return cmd
+
+
 class ClaudeConversationalAnalyticsClientInterface(
     edw_service.BaseClaudeConversationalAnalyticsClientInterface,
 ):
@@ -891,10 +992,12 @@ class Bigquery(edw_service.EdwService):
     """Returns the Conversational Analytics Client Interface instance."""
     project_id, dataset_id = _SplitClusterIdentifier(self.cluster_identifier)
     if BQ_CA_CLIENT.value == 'claude':
-      return ClaudeConversationalAnalyticsClientInterface(
-          project_id, dataset_id
-      )
-    return ConversationalAnalyticsClientInterface(project_id, dataset_id)
+      ca_client_class = ClaudeConversationalAnalyticsClientInterface
+    elif BQ_CA_CLIENT.value == 'gemini_enterprise':
+      ca_client_class = GeminiEnterpriseConversationalAnalyticsClientInterface
+    else:
+      ca_client_class = ConversationalAnalyticsClientInterface
+    return ca_client_class(project_id, dataset_id)
 
   def _Create(self):
     """Create a BigQuery cluster.

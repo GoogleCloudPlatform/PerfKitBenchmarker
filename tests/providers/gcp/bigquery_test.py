@@ -888,6 +888,180 @@ class BigqueryTestCase(pkb_common_test_case.PkbCommonTestCase):
     with self.assertRaises(errors.Benchmarks.RunError):
       interface.ExecuteQuery(QUERY_NAME)
 
+  @flagsaver.flagsaver(
+      (
+          gcp_flags.GCP_SERVICE_ACCOUNT_KEY_FILE,
+          '/path/to/SERVICE_ACCOUNT_KEY_FILE',
+      ),
+      (bigquery.BQ_CA_GE_PROJECT, 'test-ge-project'),
+      (bigquery.BQ_CA_GE_ENGINE, 'test-engine-123'),
+      (bigquery.BQ_CA_GE_LOCATION, 'global'),
+      (bigquery.BQ_CA_GE_MODEL_ID, 'gemini-2.5-flash'),
+  )
+  def testGeminiEnterpriseClientInterfaceGetMetadata(self):
+    # Arrange
+    interface = bigquery.GeminiEnterpriseConversationalAnalyticsClientInterface(
+        PROJECT_ID, DATASET_ID
+    )
+
+    # Act
+    metadata = interface.GetMetadata()
+
+    # Assert
+    self.assertDictEqual(
+        metadata,
+        {
+            'fetches_results_immediately': 'True',
+            'ca_client': 'gemini_enterprise',
+            'ge_project': 'test-ge-project',
+            'ge_engine': 'test-engine-123',
+            'ge_location': 'global',
+            'ge_model_id': 'gemini-2.5-flash',
+        },
+    )
+
+  @flagsaver.flagsaver(
+      (
+          gcp_flags.GCP_SERVICE_ACCOUNT_KEY_FILE,
+          '/path/to/SERVICE_ACCOUNT_KEY_FILE',
+      ),
+      (bigquery.BQ_CA_GE_PROJECT, 'test-ge-project'),
+      (bigquery.BQ_CA_GE_ENGINE, 'test-engine-123'),
+  )
+  def testGeminiEnterpriseClientInterfacePrepare(self):
+    # Arrange
+    interface = bigquery.GeminiEnterpriseConversationalAnalyticsClientInterface(
+        PROJECT_ID, DATASET_ID
+    )
+    mock_vm = mock.MagicMock()
+    interface.SetProvisionedAttributes(FakeBenchmarkSpec(mock_vm))
+    mock_vm.reset_mock()
+
+    # Act
+    with (
+        mock.patch.object(
+            bigquery.PythonClientInterface, 'Prepare', autospec=True
+        ) as mock_super_prepare,
+        mock.patch.object(
+            bigquery.data,
+            'ResourcePath',
+            return_value='/local/path/ge_ca_driver.py',
+            autospec=True,
+        ) as mock_resource_path,
+    ):
+      interface.Prepare('edw_common')
+
+    # Assert
+    mock_super_prepare.assert_called_once_with(interface, 'edw_common')
+    mock_vm.RemoteCommand.assert_called_once_with(
+        'source .venv/bin/activate && pip install google-cloud-discoveryengine'
+    )
+    mock_resource_path.assert_called_once_with(
+        'edw/bigquery/clients/python/ge_ca_driver.py'
+    )
+    mock_vm.PushFile.assert_called_once_with(
+        '/local/path/ge_ca_driver.py', 'ge_ca_driver.py'
+    )
+
+  @flagsaver.flagsaver(
+      (
+          gcp_flags.GCP_SERVICE_ACCOUNT_KEY_FILE,
+          '/path/to/SERVICE_ACCOUNT_KEY_FILE',
+      ),
+      (bigquery.BQ_CA_GE_PROJECT, 'test-ge-project'),
+      (bigquery.BQ_CA_GE_ENGINE, 'test-engine-123'),
+      (bigquery.BQ_CA_GE_LOCATION, 'global'),
+  )
+  def testGeminiEnterpriseClientInterfaceExecuteQuerySuccess(self):
+    # Arrange
+    interface = bigquery.GeminiEnterpriseConversationalAnalyticsClientInterface(
+        PROJECT_ID, DATASET_ID
+    )
+    interface.allow_empty_sql_results = True
+    mock_vm = mock.MagicMock()
+    interface.SetProvisionedAttributes(FakeBenchmarkSpec(mock_vm))
+
+    response_dict = {
+        'query_wall_time_in_secs': 8.5,
+        'details': {
+            'job_id': 'session-123',
+            'query_results': {
+                'text_response': 'THE_FINAL_ANSWER:(42)',
+                'generated_sql': '',
+                'retrieved_data': [],
+                'thoughts': ['Checking Knowledge Catalog'],
+                'invocation_tools': [
+                    'knowledge_catalog_search',
+                    'execute_sql_readonly',
+                ],
+                'time_to_first_token_secs': 1.5,
+                'total_stream_time_secs': 8.2,
+            },
+        },
+    }
+    mock_vm.RemoteCommand.side_effect = [
+        (None, None),
+        (json.dumps(response_dict), None),
+    ]
+
+    # Act
+    execution_time, metadata = interface.ExecuteQuery(QUERY_NAME)
+
+    # Assert
+    self.assertEqual(execution_time, 8.5)
+    self.assertEqual(metadata['text_response'], 'THE_FINAL_ANSWER:(42)')
+    self.assertEqual(metadata['job_id'], 'session-123')
+    self.assertEqual(
+        metadata['invocation_tools'],
+        ['knowledge_catalog_search', 'execute_sql_readonly'],
+    )
+    self.assertNotIn('error', metadata)
+    expected_query_file = interface._GetQueryFileName(QUERY_NAME)
+    mock_vm.RemoteCommand.assert_has_calls([
+        mock.call('[ -d . ] || mkdir -p .'),
+        mock.call(
+            'source .venv/bin/activate && python3 ge_ca_driver.py single '
+            '--ge_project=test-ge-project --ge_engine=test-engine-123 '
+            '--ge_location=global '
+            '--credentials_file=SERVICE_ACCOUNT_KEY_FILE --print_results '
+            f'--query_file={expected_query_file}',
+            suppress_logging=True,
+        ),
+    ])
+
+  @flagsaver.flagsaver(
+      (bigquery.BQ_CA_CLIENT, 'gemini_enterprise'),
+      (
+          gcp_flags.GCP_SERVICE_ACCOUNT_KEY_FILE,
+          '/path/to/SERVICE_ACCOUNT_KEY_FILE',
+      ),
+  )
+  def testBigqueryGetConversationalAnalyticsClientInterfaceGeminiEnterprise(
+      self,
+  ):
+    # Arrange
+    spec = mock.MagicMock(
+        cluster_identifier=f'{PROJECT_ID}.{DATASET_ID}',
+        snapshot=None,
+        endpoint=None,
+        db=None,
+        user=None,
+        password=None,
+        node_type=None,
+        node_count=None,
+        type='bigquery',
+    )
+    bq_service = bigquery.Bigquery(spec)
+
+    # Act
+    ca_interface = bq_service.GetConversationalAnalyticsClientInterface()
+
+    # Assert
+    self.assertIsInstance(
+        ca_interface,
+        bigquery.GeminiEnterpriseConversationalAnalyticsClientInterface,
+    )
+
   @parameterized.named_parameters(
       (
           'full_resource_path',
