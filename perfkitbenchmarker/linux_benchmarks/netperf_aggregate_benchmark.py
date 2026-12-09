@@ -98,7 +98,7 @@ def PrepareNetperfAggregate(vm):
   for benchmark in FLAGS.netperf_aggregate_benchmarks:
     vm.RemoteCommand(
         f'sed -i "s/DO_{benchmark}=0;/DO_{benchmark}=1;/g"'
-        ' /opt/pkb/netperf-netperf-2.7.0/doc/examples/runemomniaggdemo.sh'
+        f' {os.path.join(netperf.NETPERF_EXAMPLE_DIR, REMOTE_SCRIPT)}'
     )
 
   if _CONNECTED_UDP.value:

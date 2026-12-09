@@ -36,9 +36,13 @@ flags.DEFINE_integer(
     'benchmark produces.',
 )
 FLAGS = flags.FLAGS
-NETPERF_TAR = 'netperf-2.7.0.tar.gz'
-NETPERF_URL = f'https://github.com/HewlettPackard/netperf/archive/{NETPERF_TAR}'
-NETPERF_DIR = f'{linux_packages.INSTALL_DIR}/netperf-netperf-2.7.0'
+# Upstream has not tagged a release since netperf-2.7.0, so pin a commit.
+NETPERF_COMMIT = 'afc51ff9764741da4ed6702651fba9d9c23f8557'
+NETPERF_TAR = f'netperf-{NETPERF_COMMIT}.tar.gz'
+NETPERF_URL = (
+    f'https://github.com/HewlettPackard/netperf/archive/{NETPERF_COMMIT}.tar.gz'
+)
+NETPERF_DIR = f'{linux_packages.INSTALL_DIR}/netperf-{NETPERF_COMMIT}'
 
 NETPERF_SRC_DIR = NETPERF_DIR + '/src'
 NETSERVER_PATH = NETPERF_SRC_DIR + '/netserver'
@@ -65,8 +69,10 @@ def _Install(vm):
 
   vm.RemoteCommand(f'cd {NETPERF_DIR} && patch -l -p1 < netperf.patch')
 
+  # The pinned commit is not a release tarball, so it has no generated
+  # configure script; autogen.sh creates it.
   vm.RemoteCommand(
-      f'cd {NETPERF_DIR} && '
+      f'cd {NETPERF_DIR} && ./autogen.sh && '
       'CFLAGS="-fcommon -std=gnu17 -Wno-error=implicit-function-declaration '
       '-Wno-error=incompatible-pointer-types '
       f'-DHIST_NUM_OF_BUCKET={FLAGS.netperf_histogram_buckets}" '
@@ -122,13 +128,13 @@ def _CopyTar(vm):
       pass
   vm.Install('curl')
   vm.RemoteCommand(
-      f'curl {NETPERF_URL} -L -o {linux_packages.INSTALL_DIR}/{NETPERF_TAR}'
+      f'curl -fsSL {NETPERF_URL} -o {linux_packages.INSTALL_DIR}/{NETPERF_TAR}'
   )
 
 
 def YumInstall(vm):
   """Installs the netperf package on the VM."""
-  vm.InstallPackages('lksctp-tools-devel')
+  vm.InstallPackages('autoconf automake lksctp-tools-devel')
   _Install(vm)
 
 
