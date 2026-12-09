@@ -1,0 +1,23 @@
+# BEGIN_SENDER_CONFIG
+# Pcap mode has to be enabled before the TX burst is set. Enabling it clears
+# the port's TX pacing, and setting the burst computes the pacing again.
+enable all pcap
+set all txburst <TX_BURST>
+# END_SENDER_CONFIG
+set all rxburst <RX_BURST>
+clr
+# BEGIN_SENDER_CONFIG
+# Send an initial burst to trigger the installation of HW flow entries so the
+# next traffic is entirely processed in hw. Don't wait too long because entries
+# expire in 5 seconds.
+set all count <WARMUP_COUNT>
+start all
+sleep 2
+stop all
+set all count 0
+start all
+# END_SENDER_CONFIG
+sleep <DURATION>
+stop all
+sleep 5
+exit
