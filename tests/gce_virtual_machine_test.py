@@ -914,6 +914,82 @@ class GCEVMFlagsTestCase(pkb_common_test_case.PkbCommonTestCase):
     self.assertNotIn('TERMINATE', cmd)
     self.assertNotIn('MIGRATE', cmd)
 
+  @parameterized.named_parameters(
+      ('z3_standardlssd_14', 'z3-highmem-14-standardlssd', 'MIGRATE'),
+      ('z3_standardlssd_88', 'z3-highmem-88-standardlssd', 'MIGRATE'),
+      ('z3_standardlssd_176', 'z3-highmem-176-standardlssd', 'TERMINATE'),
+      ('z3_highlssd_44', 'z3-highmem-44-highlssd', 'MIGRATE'),
+      ('z3_highlssd_88', 'z3-highmem-88-highlssd', 'TERMINATE'),
+      ('z3_base_88', 'z3-highmem-88', 'TERMINATE'),
+      ('z3_base_176', 'z3-highmem-176', 'TERMINATE'),
+      ('bare_metal', 'c3-standard-192-metal', 'TERMINATE'),
+  )
+  def testDefaultOnHostMaintenanceByMachineType(
+      self, machine_type, expected_policy
+  ):
+    cmd, call_count = self._CreateVmCommand(machine_type=machine_type)
+    self.assertEqual(call_count, 1)
+    self.assertIn(f'--maintenance-policy {expected_policy}', cmd)
+
+  @parameterized.named_parameters(
+      ('rdma', 'RDMA'),
+      ('irdma', 'IRDMA'),
+      ('mrdma', 'MRDMA'),
+  )
+  def testDefaultOnHostMaintenanceWithRdmaNic(self, nic_type):
+    cmd, call_count = self._CreateVmCommand(
+        gce_nic_types=['GVNIC', nic_type],
+        gce_subnet_name=['s1', 's2'],
+        gce_nic_queue_counts=['default', 'default'],
+    )
+    self.assertEqual(call_count, 1)
+    expected_flag = '--maintenance-policy'
+    self.assertIn(f'{expected_flag} TERMINATE', cmd)
+
+  @parameterized.named_parameters(
+      ('rdma', 'RDMA'),
+      ('irdma', 'IRDMA'),
+      ('mrdma', 'MRDMA'),
+  )
+  def testMigrateOnMaintenanceFlagTrueWithRdmaNic(self, nic_type):
+    with self.assertRaises(errors.Config.InvalidValue) as cm:
+      self._CreateVmCommand(
+          gce_migrate_on_maintenance=True,
+          gce_nic_types=['GVNIC', nic_type],
+          gce_subnet_name=['s1', 's2'],
+      )
+    self.assertEqual(
+        str(cm.exception),
+        (
+            'Cannot set flag gce_migrate_on_maintenance on instances with GPUs,'
+            ' network placement groups, preemption, RDMA NICs, or machine types'
+            ' that do not support live migration, as it is not supported by'
+            ' GCP.'
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('z3_standardlssd_176', 'z3-highmem-176-standardlssd'),
+      ('z3_highlssd_88', 'z3-highmem-88-highlssd'),
+      ('bare_metal', 'c3-standard-192-metal'),
+  )
+  def testMigrateOnMaintenanceFlagTrueWithUnsupportedMachineType(
+      self, machine_type
+  ):
+    with self.assertRaises(errors.Config.InvalidValue) as cm:
+      self._CreateVmCommand(
+          gce_migrate_on_maintenance=True, machine_type=machine_type
+      )
+    self.assertEqual(
+        str(cm.exception),
+        (
+            'Cannot set flag gce_migrate_on_maintenance on instances with GPUs,'
+            ' network placement groups, preemption, RDMA NICs, or machine types'
+            ' that do not support live migration, as it is not supported by'
+            ' GCP.'
+        ),
+    )
+
   def testMigrateOnMaintenanceFlagTrueWithGpus(self):
     with self.assertRaises(errors.Config.InvalidValue) as cm:
       self._CreateVmCommand(
@@ -923,8 +999,9 @@ class GCEVMFlagsTestCase(pkb_common_test_case.PkbCommonTestCase):
         str(cm.exception),
         (
             'Cannot set flag gce_migrate_on_maintenance on instances with GPUs,'
-            ' network placement groups, or preemption, as it is not supported'
-            ' by GCP.'
+            ' network placement groups, preemption, RDMA NICs, or machine types'
+            ' that do not support live migration, as it is not supported by'
+            ' GCP.'
         ),
     )
 

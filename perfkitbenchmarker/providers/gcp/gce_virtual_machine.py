@@ -585,6 +585,25 @@ def IsLiveMigratableConfidentialCompute(machine_type: str):
   return False
 
 
+def _GetDefaultOnHostMaintenance(machine_type: str | None) -> str | None:
+  """Returns required host maintenance policy only when GCE rejects unset policy."""
+  if not machine_type or not isinstance(machine_type, str):
+    return None
+  parts = machine_type.lower().split('-')
+  family = parts[0]
+  if 'metal' in parts:
+    return 'TERMINATE'
+  vcpus = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+  if family == 'z3':
+    if vcpus is not None and (
+        (machine_type.endswith('-standardlssd') and vcpus <= 88)
+        or (machine_type.endswith('-highlssd') and vcpus <= 44)
+    ):
+      return 'MIGRATE'
+    return 'TERMINATE'
+  return None
+
+
 class GceVirtualMachine(virtual_machine.BaseVirtualMachine):
   """Object representing a Google Compute Engine Virtual Machine."""
 
@@ -653,36 +672,7 @@ class GceVirtualMachine(virtual_machine.BaseVirtualMachine):
         self.gce_nic_types[idx] = 'VIRTIO_NET'
     self.gce_egress_bandwidth_tier = gcp_flags.EGRESS_BANDWIDTH_TIER.value
     self.gce_shielded_secure_boot = FLAGS.gce_shielded_secure_boot
-    # Default to GCE default (Live Migration)
-    self.on_host_maintenance = None
-    # https://cloud.google.com/compute/docs/instances/live-migration-process#limitations
-    # https://cloud.google.com/compute/docs/instances/placement-policies-overview#restrictions
-    # TODO(pclay): Update if this assertion ever changes
-    if (
-        FLAGS['gce_migrate_on_maintenance'].present
-        and FLAGS.gce_migrate_on_maintenance
-        and (self.gpu_count or self.network.placement_group or self.preemptible)
-    ):
-      raise errors.Config.InvalidValue(
-          'Cannot set flag gce_migrate_on_maintenance on instances with GPUs,'
-          ' network placement groups, or preemption, as it is not supported by'
-          ' GCP.'
-      )
-    if (
-        self.gpu_count
-        or self.network.placement_group
-        or self.preemptible
-        or (
-            gcp_flags.GCE_CONFIDENTIAL_COMPUTE.value
-            and not IsLiveMigratableConfidentialCompute(self.machine_type)
-        )
-    ):
-      self.on_host_maintenance = 'TERMINATE'
-    elif FLAGS['gce_migrate_on_maintenance'].present:
-      if FLAGS.gce_migrate_on_maintenance:
-        self.on_host_maintenance = 'MIGRATE'
-      else:
-        self.on_host_maintenance = 'TERMINATE'
+    self.on_host_maintenance = self._OnHostMaintenance()
 
     self.automatic_restart = FLAGS.gce_automatic_restart
     self.preempt_marker = None
@@ -700,6 +690,38 @@ class GceVirtualMachine(virtual_machine.BaseVirtualMachine):
         self, None, 0  # pyrefly: ignore[bad-argument-type]
     )
     self.skip_existence_check = False
+
+  def _OnHostMaintenance(self) -> str | None:
+    """Returns the GCE onHostMaintenance policy for this VM, or None for GCE default."""
+    default_policy = _GetDefaultOnHostMaintenance(self.machine_type)
+    cannot_live_migrate = (
+        self.gpu_count
+        or (self.network is not None and self.network.placement_group)
+        or self.preemptible
+        or any(nic in ('RDMA', 'IRDMA', 'MRDMA') for nic in self.gce_nic_types)
+        or default_policy == 'TERMINATE'
+    )
+    # https://cloud.google.com/compute/docs/instances/live-migration-process#limitations
+    # https://cloud.google.com/compute/docs/instances/placement-policies-overview#restrictions
+    # TODO(pclay): Update if this assertion ever changes
+    if (
+        FLAGS['gce_migrate_on_maintenance'].present
+        and FLAGS.gce_migrate_on_maintenance
+        and cannot_live_migrate
+    ):
+      raise errors.Config.InvalidValue(
+          'Cannot set flag gce_migrate_on_maintenance on instances with GPUs,'
+          ' network placement groups, preemption, RDMA NICs, or machine types'
+          ' that do not support live migration, as it is not supported by GCP.'
+      )
+    if cannot_live_migrate or (
+        gcp_flags.GCE_CONFIDENTIAL_COMPUTE.value
+        and not IsLiveMigratableConfidentialCompute(self.machine_type)
+    ):
+      return 'TERMINATE'
+    if FLAGS['gce_migrate_on_maintenance'].present:
+      return 'MIGRATE' if FLAGS.gce_migrate_on_maintenance else 'TERMINATE'
+    return default_policy
 
   def _GetNetwork(self):
     """Returns the GceNetwork to use."""
