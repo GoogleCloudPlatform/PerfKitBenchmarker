@@ -190,6 +190,19 @@ def _PerPortPps(total_pkts: int, duration: int, num_ports: int) -> int:
   return total_pkts // duration // num_ports
 
 
+def _FormatLcoreList(core_spec: str, max_lcores: int) -> str:
+  """Returns a DPDK EAL `-l` lcore list for core 0 plus `core_spec`."""
+  tokens = [t for t in re.split(r'[#:/\[\]\s]+', core_spec) if t]
+  lcores = {0} | linux_virtual_machine.ParseRangeList(','.join(tokens))
+  invalid = sorted(c for c in lcores if not 0 <= c < max_lcores)
+  if invalid:
+    raise errors.Config.InvalidValue(
+        f'Configured lcores {invalid} in {core_spec!r} are outside'
+        f' [0, {max_lcores}).'
+    )
+  return ','.join(str(c) for c in sorted(lcores))
+
+
 def GetConfig(user_config: Mapping[Any, Any]) -> Mapping[Any, Any]:
   """Merge BENCHMARK_CONFIG with user_config to create benchmark_spec.
 
@@ -689,9 +702,11 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
         rx_cores_arg += f' -m "{rx_core_list}.{port_num}"'
 
       # Build pktgen commands for the current core configuration
+      tx_lcores_arg = _FormatLcoreList(tx_cores, num_lcores)
+      rx_lcores_arg = _FormatLcoreList(rx_cores, num_lcores)
       tx_cmd = (
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
-          f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l 0-{num_lcores-1}'
+          f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l {tx_lcores_arg}'
           f' -n {num_memory_channels}{eal_tx_args} --'
           f' --txd={_DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{tx_cores_arg}'
@@ -700,7 +715,7 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
       )
       rx_cmd = (
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
-          f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l 0-{num_lcores-1}'
+          f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l {rx_lcores_arg}'
           f' -n {num_memory_channels}{eal_rx_args} --'
           f' --txd={_DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{rx_cores_arg}'

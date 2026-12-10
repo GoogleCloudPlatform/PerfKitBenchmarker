@@ -21,6 +21,7 @@ from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
 from perfkitbenchmarker import benchmark_spec
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import sample
 from perfkitbenchmarker.linux_benchmarks import dpdk_pktgen_benchmark
 
@@ -143,6 +144,76 @@ class DpdkBenchmarkTestCase(parameterized.TestCase, unittest.TestCase):
     self.assertEqual(
         output_samples[0].metadata['dpdk_pktgen_txd_effective'], 4096
     )
+    for vm_idx in (0, 1):
+      pktgen_cmds = [
+          call.args[0]
+          for call in self.bm_spec.vms[vm_idx].RemoteCommand.call_args_list
+          if './usr/local/bin/pktgen' in call.args[0]
+      ]
+      self.assertNotEmpty(pktgen_cmds)
+      for cmd in pktgen_cmds:
+        self.assertIn(' -l 0,1,8 -n ', cmd)
+        self.assertNotIn(' -l 0-15 ', cmd)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='single_port',
+          core_spec='[2:1]',
+          max_lcores=16,
+          expected='0,1,2',
+      ),
+      dict(
+          testcase_name='discontiguous_single_port',
+          core_spec='[8:1]',
+          max_lcores=16,
+          expected='0,1,8',
+      ),
+      dict(
+          testcase_name='multi_port_smt_discontiguous',
+          core_spec='[6:1-5]#[14:9-13]',
+          max_lcores=16,
+          expected='0,1,2,3,4,5,6,9,10,11,12,13,14',
+      ),
+      dict(
+          testcase_name='slash_separated_cores',
+          core_spec='[1/3:2/4]',
+          max_lcores=16,
+          expected='0,1,2,3,4',
+      ),
+      dict(
+          testcase_name='high_core_ids',
+          core_spec='[2:1]#[51:52]',
+          max_lcores=128,
+          expected='0,1,2,51,52',
+      ),
+      dict(
+          testcase_name='multi_nic_128_lcores',
+          core_spec='[8:1-7]#[16:9-15]',
+          max_lcores=128,
+          expected='0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16',
+      ),
+  )
+  def testFormatLcoreList(self, core_spec, max_lcores, expected):
+    self.assertEqual(
+        dpdk_pktgen_benchmark._FormatLcoreList(core_spec, max_lcores),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='core_exceeds_max_lcores',
+          core_spec='[8:1-7]#[16:9-15]',
+          max_lcores=16,
+      ),
+      dict(
+          testcase_name='non_positive_max_lcores',
+          core_spec='[2:1]',
+          max_lcores=0,
+      ),
+  )
+  def testFormatLcoreListOutOfRange(self, core_spec, max_lcores):
+    with self.assertRaises(errors.Config.InvalidValue):
+      dpdk_pktgen_benchmark._FormatLcoreList(core_spec, max_lcores)
 
   @parameterized.named_parameters(
       dict(
