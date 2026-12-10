@@ -667,6 +667,20 @@ class GcpClusterTest(pkb_common_test_case.PkbCommonTestCase):
       with self.assertRaises(errors.Config.InvalidValue):
         self._CreateA4K8sCluster()
 
+  def testGkeK8sClusterDeleteUsesDestroyTimeout(self):
+    k8s_cluster = self._CreateA4K8sCluster()
+    self.mock_issue.reset_mock()
+    k8s_cluster._Delete()
+    self.mock_issue.assert_called_once_with(
+        [
+            'gcluster',
+            'destroy',
+            f'{vm_util.GetTempDir()}/{k8s_cluster.name}',
+            '--auto-approve',
+        ],
+        timeout=1800,
+    )
+
   def testA4ClusterRenderClusterConfigSpotAndReservation(self):
     vm_config = {
         'cloud': 'GCP',

@@ -33,6 +33,7 @@ from perfkitbenchmarker.providers.gcp import util
 FLAGS = absl_flags.FLAGS
 _CONFIG_FILE_NAME = 'cluster.yaml'
 _DEPLOY_TIMEOUT = 1800
+_DESTROY_TIMEOUT = 1800
 
 
 def _DeployGcluster(config: str, config_path: str) -> None:
@@ -63,7 +64,7 @@ def _DestroyGcluster(cluster_name: str) -> None:
           f'{vm_util.GetTempDir()}/{cluster_name}',
           '--auto-approve',
       ],
-      timeout=600,
+      timeout=_DESTROY_TIMEOUT,
   )
 
 
