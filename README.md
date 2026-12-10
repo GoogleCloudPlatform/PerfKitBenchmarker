@@ -154,9 +154,6 @@ If Python is not installed, you can likely install it using your distribution's
 package manager, or see the
 [Python Download page](https://www.python.org/downloads/).
 
-<!-- copybara:strip_begin(internal) -->
-<!--* pragma: { seclinter_this_is_fine: true } *-->
-<!-- copybara:strip_end -->
 ```
 # install pyenv to install python on persistent home directory
 curl https://pyenv.run | bash
@@ -173,9 +170,6 @@ source ~/.bashrc
 pyenv install 3.12
 pyenv global 3.12
 ```
-<!-- copybara:strip_begin(internal) -->
-<!--* pragma: { seclinter_this_is_fine: false } *-->
-<!-- copybara:strip_end -->
 
 ## Install PerfKit Benchmarker
 

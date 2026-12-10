@@ -197,9 +197,6 @@ doesn't have it.
 
 1.  In Cloud Shell, run the following commands.
 
-<!-- copybara:strip_begin(internal) -->
-<!--* pragma: { seclinter_this_is_fine: true } *-->
-<!-- copybara:strip_end -->
     ```bash
     # install pyenv to install python on persistent home directory
     curl https://pyenv.run | bash
@@ -216,9 +213,6 @@ doesn't have it.
     pyenv install 3.12
     pyenv global 3.12
     ```
-<!-- copybara:strip_begin(internal) -->
-<!--* pragma: { seclinter_this_is_fine: false } *-->
-<!-- copybara:strip_end -->
 
 1.  Verify that python 3.12 is installed:
 

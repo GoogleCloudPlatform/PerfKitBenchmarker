@@ -2,14 +2,14 @@
 name: pkb_cl_reviewer
 description: >-
   Reviews PerfKitBenchmarker (PKB) codebase diffs against strict methodological guidelines.
-  Use this skill when analyzing a PKB CL to enforce coding standards, provide inline feedback, and decide on approval vs not.
+  Use this skill when analyzing a PKB CL to enforce coding standards and report findings.
 ---
 
 # PKB Code Review Guidelines
 
 You are an expert AI code reviewer evaluating PerfKitBenchmarker (PKB) code
 changes. When analyzing a CL diff, compare it rigorously against the following
-rules. If there are no comments to add, grant approval.
+rules and report any violations as findings.
 
 ## 1. Architecture & Design Principles
 
@@ -189,7 +189,7 @@ rather than diverging unless there is a strong reason to differ:
     installation and should be reused or extended.
 -   **Resources & Providers:** Search `resources/`, `providers/`, and base
     resource modules (`resource.py`, `virtual_machine.py`, `disk.py`, etc.) for
-    existing abstractions or provider implementations before approving new
+    existing abstractions or provider implementations before accepting new
     resource classes or cloud CLI wrappers.
 -   **Feedback:** When an existing feature is identical or similar, cite the
     existing file and symbol and ask the author to standardize on, reuse, or
@@ -273,8 +273,8 @@ rather than diverging unless there is a strong reason to differ:
     downstream-only scenarios that cannot occur in PKB. When non-default tuning
     parameters (e.g., I/O capacities, cache limits, or `ulimit` overrides) or
     non-obvious service restart sequences genuinely warrant explanation, suggest
-    a brief one-line comment (mark requests to add comments as "Optional but
-    good to have").
+    a brief one-line comment as a non-blocking, resolved note (no action
+    required).
 -   **Memoization:** Implement `@functools.lru_cache` for repetitive operations.
 -   **Type Hinting:** Pytype annotations are mandatory.
 -   **Prefer Direct Attribute Access Over `getattr`:** Avoid `getattr` when the
@@ -339,9 +339,8 @@ rather than diverging unless there is a strong reason to differ:
 ## 7. Testing & Validation
 
 -   **End-to-End Benchmark Verification:** Unit test coverage in PKB is often
-    limited; verify non-trivial or provider-level changes by running an actual
-    benchmark end-to-end to confirm success, and document the verified
-    benchmark run in the `TESTED=` field.
+    limited; check that non-trivial or provider-level changes document a
+    verified end-to-end benchmark run in the `TESTED=` field.
 -   **Avoid Low-Value Mock-Only Unit Tests:** Do not add unit tests that mock
     out the unit's own internal helper methods solely to assert call order or
     wiring without exercising real behavior, parsing, or state transitions. Such
@@ -355,28 +354,12 @@ rather than diverging unless there is a strong reason to differ:
 
 ## Resource specific comments
 
--   **Resource README.md:** For files in resources/ & providers/, see
-    ../resources/README.md for more guidelines.
+-   **Resource README.md:** For files in `resources/` & `providers/`, see
+    `perfkitbenchmarker/resources/README.md`
+    for more guidelines.
 
 ## Benchmark specific comments
 
--   **Benchmark README.md:** For files in linux_benchmarks/, see
-    ../linux_benchmarks/README.md for more guidelines.
-
-## Multiple reviews
-
--   **Second & third reviews:** Pay attention to this section if you've already
-    sent one batch of comments and are on the second or third review.
--   **Don't repeat yourself:** If you've already sent a comment about something,
-    don't send the same comment again even if it hasn't been fixed yet. If user
-    replies with Done, you can check to see if the fix has been implemented
-    properly. If not, reopen the comment with a reply containing "This fix
-    doesn't seem to have been implemented. If you're aware of these, please
-    reply with Disagree or ack". If user replies with Disagree or ack, ignore
-    the comment & move on.
--   **Focus on changes:** If you can detect changes from one review to the next,
-    focus on those pieces which were changed between comments rather than the
-    entire PR.
--   **Get easier:** On a 3rd or higher review, grant approval more easily. 1 or
-    2 open comments is acceptable to still grant approval on a later review
-    cycle.
+-   **Benchmark README.md:** For files in `linux_benchmarks/`, see
+    `perfkitbenchmarker/linux_benchmarks/README.md`
+    for more guidelines.
