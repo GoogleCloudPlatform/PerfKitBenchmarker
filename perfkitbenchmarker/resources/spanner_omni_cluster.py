@@ -59,6 +59,8 @@ import yaml
 
 RELEASE_NAME: str = 'spanner-omni'
 NAMESPACE: str = 'spanner-ns'
+SERVICE_NAME: str = 'spanner'
+_SERVICE_FQDN: str = f'{SERVICE_NAME}.{NAMESPACE}.svc'
 EXTERNAL_STORAGE_ID: str = 'backup-storage'
 PGADAPTER_PORT: int = pgadapter.DEFAULT_PORT
 _PGADAPTER_VERSION: str = '0.56.4'
@@ -68,6 +70,7 @@ _PGADAPTER_JVM_ARGS = flags.DEFINE_string(
     'Optional JVM heap and GC arguments passed to PGAdapter on the client VM.',
 )
 _PGADAPTER_MAX_SESSIONS: int = 5000
+_PGADAPTER_NUM_CHANNELS: int = 50
 _DATABASE_DIALECT: str = 'POSTGRESQL'
 # Spanner caps imported backup expiration at 397d after the snapshot timestamp;
 # 1d is sufficient for ephemeral benchmark clusters.
@@ -356,16 +359,17 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       generates TLS certificates (with the Spanner CLI on the client VM), and
       creates the TLS and admin password Kubernetes Secrets.
     * `_Create`: fetches the license key and installs the Helm chart.
-    * `_IsReady`: all Spanner pods are Ready and the bootstrap job completed.
+    * `_IsReady`: all Spanner pods, optional LoadBalancer IP, and the bootstrap
+      job are ready.
     * `_PostCreate`: logs into the CLI, registers external backup storage and
       restores the database from a backup or creates an empty database.
     * `_Delete`: stops PGAdapter, uninstalls the release and deletes the PVCs
       so the underlying persistent disks do not leak.
 
   Provider subclasses set `CLOUD`, `HELM_PLATFORM` and `STORAGE_CLASS` and
-  implement `_FetchLicenseKeyFile`, `_GetRegionFromZone`, and
-  `_BuildZoneShortNames`; they may override `_ExternalStorageCliArgs` and
-  `CheckSpecPrerequisites`.
+  implement `_FetchLicenseKeyFile`, `_GetRegionFromZone`,
+  `_BuildZoneShortNames`, and `_GetLoadBalancerIp`; they may override
+  `_ExternalStorageCliArgs` and `CheckSpecPrerequisites`.
 
   Attributes:
     spec: The `SpannerOmniClusterSpec`.
@@ -376,6 +380,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     omni_version: The resolved Spanner Omni release version tag.
     pod_endpoints: Sorted `(pod_name, pod_ip)` tuples of the Spanner pods; the
       first entry is a root server in the client VM's zone when possible.
+    load_balancer_ip: Assigned `spanner` Service LoadBalancer IP, if any.
     spanner_restored: True once the database has been restored from a backup.
   """
 
@@ -404,6 +409,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     self.database_name = omni_spec.database_name
     self.omni_version: str | None = omni_spec.version
     self.pod_endpoints: list[tuple[str, str]] = []
+    self.load_balancer_ip: str | None = None
     self.spanner_restored: bool = False
     self.restore_duration_sec: float | None = None
     self._admin_password: str | None = None
@@ -748,13 +754,16 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     )
 
   def _IsReady(self) -> bool:
-    """Returns True once all pods are Ready and the bootstrap job completed."""
+    """Returns True once pods, bootstrap job, and LoadBalancer IP are ready."""
     try:
       self.pod_endpoints = self._GetReadyPodEndpoints()
+      if not self._IsBootstrapJobComplete():
+        return False
+      self.load_balancer_ip = self._GetLoadBalancerIp()
     except errors.Resource.RetryableCreationError as e:
-      logging.info('Spanner Omni pods not ready yet: %s', e)
+      logging.info('Spanner Omni cluster not ready yet: %s', e)
       return False
-    return self._IsBootstrapJobComplete()
+    return True
 
   def _PostCreate(self) -> None:
     """Logs in, creates or restores the database, and sets up PGAdapter."""
@@ -1152,6 +1161,19 @@ class BaseSpannerOmniCluster(resource.BaseResource):
             f'Spanner Omni bootstrap job failed: {cond}'
         )
     return False
+
+  @abc.abstractmethod
+  def _GetLoadBalancerIp(self) -> str | None:
+    """Returns the `spanner` Service LoadBalancer IP, or None for pod routing.
+
+    Provider subclasses implement this to extract a routable LoadBalancer IP
+    for `SERVICE_NAME` (e.g. GKE `status.loadBalancer.ingress[].ip`), or return
+    `None` to fall back to direct pod-IP routing.
+
+    Raises:
+      errors.Resource.RetryableCreationError: Subclasses may raise while an
+        expected LoadBalancer IP is still provisioning.
+    """
 
   @vm_util.Retry(
       poll_interval=10,
@@ -1711,13 +1733,18 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   def ConfigureClientPodHosts(
       self, client_vm: virtual_machine.BaseVirtualMachine
   ) -> None:
-    """Maps `<pod>.pod.<namespace>` hostnames to Pod IPs in `/etc/hosts`."""
+    """Maps pod and Service LoadBalancer hostnames in `/etc/hosts`."""
     if not self.pod_endpoints:
       self.WaitForPodsReady()
     host_lines = [_HOSTS_MARKER_BEGIN]
     for pod_name, pod_ip in self.pod_endpoints:
       pod_fqdn = f'{pod_name}.pod.{NAMESPACE}'
       host_lines.append(f'{pod_ip} {pod_fqdn} {pod_fqdn}.svc.cluster.local')
+    if self.load_balancer_ip:
+      host_lines.append(
+          f'{self.load_balancer_ip} {_SERVICE_FQDN}'
+          f' {_SERVICE_FQDN}.cluster.local'
+      )
     host_lines.append(_HOSTS_MARKER_END)
     hosts_block = '\n'.join(host_lines)
     client_vm.RemoteCommand(
@@ -1773,9 +1800,10 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       self.ConfigureClientPodHosts(client_vm)
     self._PushAdminPasswordFile(client_vm)
 
-    first_pod_host = (
-        f'{self.first_pod_name}.pod.{NAMESPACE}:{_SPANNER_GRPC_PORT}'
-    )
+    endpoint_host = f'{self.first_pod_name}.pod.{NAMESPACE}'
+    if self.load_balancer_ip:
+      endpoint_host = _SERVICE_FQDN
+    endpoint = f'{endpoint_host}:{_SPANNER_GRPC_PORT}'
     # Safe inside PGAdapter's double-quoted `-r` argument: bash does not
     # re-parse quotes from `$(cat ...)`, `GenerateRandomDbPassword()` emits only
     # ASCII alphanumerics and `-`, and `_PushAdminPasswordFile()` rejects `;`,
@@ -1787,6 +1815,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     if sessions > 0:
       jdbc_parts.append(f'minSessions={sessions}')
       jdbc_parts.append(f'maxSessions={max(sessions, _PGADAPTER_MAX_SESSIONS)}')
+    jdbc_parts.append(f'numChannels={_PGADAPTER_NUM_CHANNELS}')
     jvm_args = (
         f'{_PGADAPTER_JVM_ARGS.value.strip()} '
         f'-Djavax.net.ssl.trustStore={_CLIENT_TRUSTSTORE_PATH} '
@@ -1795,7 +1824,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     pgadapter.Start(
         client_vm,
         database_name=database_name,
-        endpoint=first_pod_host,
+        endpoint=endpoint,
         jdbc_props=';'.join(jdbc_parts),
         username=_ADMIN_USERNAME,
         jvm_args=jvm_args,

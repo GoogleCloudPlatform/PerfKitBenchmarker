@@ -258,9 +258,10 @@ def WaitForRollout(
   )
 
 
-@vm_util.Retry(retryable_exceptions=(errors.Resource.RetryableCreationError,))
-def GetLoadBalancerIP(service_name: str):
-  """Returns the IP address of a LoadBalancer service when ready."""
+def GetLoadBalancerIPOnce(
+    service_name: str, namespace: str | None = None
+) -> str:
+  """Returns the IP address of a LoadBalancer service if ready, else raises."""
   get_cmd = [
       'get',
       'service',
@@ -268,6 +269,8 @@ def GetLoadBalancerIP(service_name: str):
       '-o',
       'jsonpath={.status.loadBalancer.ingress[0].ip}',
   ]
+  if namespace:
+    get_cmd.extend(['-n', namespace])
 
   stdout, _, _ = kubectl.RunKubectlCommand(get_cmd)
 
@@ -280,6 +283,12 @@ def GetLoadBalancerIP(service_name: str):
     ) from e
 
   return format(ip_address)
+
+
+@vm_util.Retry(retryable_exceptions=(errors.Resource.RetryableCreationError,))
+def GetLoadBalancerIP(service_name: str, namespace: str | None = None) -> str:
+  """Returns the IP address of a LoadBalancer service when ready."""
+  return GetLoadBalancerIPOnce(service_name, namespace=namespace)
 
 
 @vm_util.Retry(retryable_exceptions=(errors.Resource.RetryableCreationError,))

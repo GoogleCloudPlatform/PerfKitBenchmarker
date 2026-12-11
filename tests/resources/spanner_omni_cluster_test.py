@@ -101,6 +101,9 @@ class FakeSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
     bucket = getattr(self.spec, 'fake_bucket', None)
     return [f'--fake-bucket={bucket}'] if bucket else []
 
+  def _GetLoadBalancerIp(self) -> str | None:
+    return None
+
 
 class _PicklableDummyVm:
   """Minimal picklable VM stub for testing cluster + query tools pickling."""
@@ -1990,7 +1993,7 @@ class ClientTest(SpannerOmniClusterTestBase):
           '-Xms8g -Xmx8g -XX:+UseG1GC -XX:ParallelGCThreads=8'
       )
   )
-  def testStartPgAdapterWithoutSessionsKeepsDynamicChannels(self):
+  def testStartPgAdapterSetsDefaultNumChannelsAndJvmArgs(self):
     pushed_passwords = []
 
     def _PushFile(local_path, unused_remote_path):
@@ -2006,13 +2009,13 @@ class ClientTest(SpannerOmniClusterTestBase):
     self.assertIn('-d benchbase', start_cmd)
     self.assertIn('-e spanner-a-rt-0.pod.spanner-ns:15000', start_cmd)
     self.assertIn(
-        'type=omni;username=admin;password=$(cat /tmp/omni_tls/admin_pw.txt)',
+        'type=omni;username=admin;password=$(cat'
+        ' /tmp/omni_tls/admin_pw.txt);numChannels=50',
         start_cmd,
     )
     self.assertIn('-Xms8g -Xmx8g', start_cmd)
     self.assertNotIn('Test-Password-123', start_cmd)
     self.assertNotIn('minSessions', start_cmd)
-    self.assertNotIn('numChannels', start_cmd)
     self.assertEqual(pushed_passwords, ['Test-Password-123'])
     rc_cmds = [
         call.args[0]
@@ -2042,6 +2045,26 @@ class ClientTest(SpannerOmniClusterTestBase):
     ]
     self.assertTrue(any('/etc/hosts' in cmd for cmd in remote_cmds))
     self.assertEqual(os.listdir(self.temp_dir), [])
+
+  def testStartPgAdapterUsesLoadBalancerEndpointWhenAvailable(self):
+    cluster = self._NewCluster()
+    cluster.load_balancer_ip = '10.128.0.10'
+
+    cluster.StartPgAdapter(self.mock_client_vm, 'sbtest')
+
+    start_cmd = self._StartCommand()
+    self.assertIn('-e spanner.spanner-ns.svc:15000', start_cmd)
+    hosts_cmd = next(
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+        if '/etc/hosts' in call.args[0]
+    )
+    self.assertIn('10.68.0.5 spanner-a-rt-0.pod.spanner-ns', hosts_cmd)
+    self.assertIn(
+        '10.128.0.10 spanner.spanner-ns.svc'
+        ' spanner.spanner-ns.svc.cluster.local',
+        hosts_cmd,
+    )
 
   def testStartPgAdapterRaisesWithLogTailWhenNotReady(self):
     self.enter_context(
@@ -2193,8 +2216,7 @@ class ClientTest(SpannerOmniClusterTestBase):
     cluster.client_vm_query_tools.Connect(sessions=250, database_name='sbtest')
     start_cmd = self._StartCommand()
     self.assertIn('-d sbtest', start_cmd)
-    self.assertIn(';minSessions=250;maxSessions=5000', start_cmd)
-    self.assertNotIn('numChannels', start_cmd)
+    self.assertIn(';minSessions=250;maxSessions=5000;numChannels=50', start_cmd)
 
     cluster.client_vm_query_tools.Connect(sessions=0, database_name='sbtest')
     zero_cmd = self._StartCommand()

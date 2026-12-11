@@ -35,6 +35,7 @@ from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.providers.gcp import util as gcp_util
 from perfkitbenchmarker.resources import spanner_omni_cluster
 from perfkitbenchmarker.resources import spanner_omni_cluster_spec
+from perfkitbenchmarker.resources.container_service import kubernetes_commands
 
 _SPANNER_OMNI_GCS_BACKUP_BUCKET = flags.DEFINE_string(
     'spanner_omni_gcs_backup_bucket',
@@ -259,3 +260,24 @@ class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
     if not self.gcp_spec.gcs_backup_bucket:
       return []
     return [f'--gcs-bucket-name={self.gcp_spec.gcs_backup_bucket}']
+
+  def _GetLoadBalancerIp(self) -> str | None:
+    """Returns the GKE `spanner` Service LoadBalancer IP.
+
+    Raises:
+      errors.Resource.RetryableCreationError: If fetching the Service fails or
+        the LoadBalancer IP is not ready yet.
+    """
+    service_name = spanner_omni_cluster.SERVICE_NAME
+    try:
+      return kubernetes_commands.GetLoadBalancerIPOnce(
+          service_name, namespace=spanner_omni_cluster.NAMESPACE
+      )
+    except (
+        errors.VmUtil.IssueCommandError,
+        errors.VmUtil.IssueCommandTimeoutError,
+    ) as e:
+      raise errors.Resource.RetryableCreationError(
+          f'Spanner Omni Service {service_name!r} LoadBalancer IP not ready:'
+          f' {e}'
+      ) from e

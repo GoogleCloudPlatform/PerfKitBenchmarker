@@ -28,6 +28,7 @@ from perfkitbenchmarker.providers.gcp import util as gcp_util
 from perfkitbenchmarker.resources import spanner_omni_cluster
 from perfkitbenchmarker.resources import spanner_omni_cluster_spec
 from perfkitbenchmarker.resources.container_service import container
+from perfkitbenchmarker.resources.container_service import kubernetes_commands
 from tests import pkb_common_test_case
 
 FLAGS = flags.FLAGS
@@ -337,6 +338,23 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
         errors.Config.InvalidValue, 'spanner_omni_license_uri must be set'
     ):
       cluster.CheckPrerequisites()
+
+  def testGetLoadBalancerIp(self):
+    mock_get_lb = self.enter_context(
+        mock.patch.object(
+            kubernetes_commands,
+            'GetLoadBalancerIPOnce',
+            return_value='10.0.0.9',
+        )
+    )
+    self.assertEqual(self._NewCluster()._GetLoadBalancerIp(), '10.0.0.9')
+    mock_get_lb.assert_called_once_with('spanner', namespace='spanner-ns')
+
+    mock_get_lb.side_effect = errors.VmUtil.IssueCommandError('not found')
+    with self.assertRaisesRegex(
+        errors.Resource.RetryableCreationError, 'LoadBalancer IP not ready'
+    ):
+      self._NewCluster()._GetLoadBalancerIp()
 
 
 if __name__ == '__main__':
