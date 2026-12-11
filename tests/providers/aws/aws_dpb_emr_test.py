@@ -66,6 +66,11 @@ _BASE_JOB_RUN_PAYLOAD: dict[str, Any] = {
                 ),
             }
         },
+        'totalResourceUtilization': {
+            'vCPUHour': 99.9,
+            'memoryGBHour': 399.6,
+            'storageGBHour': 3000.0,
+        },
         'tags': {},
     }
 }
@@ -106,15 +111,15 @@ def _GetJobRunMockPayload(
 ) -> dict[str, Any]:
   payload = copy.deepcopy(_BASE_JOB_RUN_PAYLOAD)
   if vcpu_hour is not None:
-    payload['jobRun'].setdefault('totalResourceUtilization', {})[
+    payload['jobRun'].setdefault('billedResourceUtilization', {})[
         'vCPUHour'
     ] = vcpu_hour
   if memory_gb_hour is not None:
-    payload['jobRun'].setdefault('totalResourceUtilization', {})[
+    payload['jobRun'].setdefault('billedResourceUtilization', {})[
         'memoryGBHour'
     ] = memory_gb_hour
   if storage_gb_hour is not None:
-    payload['jobRun'].setdefault('totalResourceUtilization', {})[
+    payload['jobRun'].setdefault('billedResourceUtilization', {})[
         'storageGBHour'
     ] = storage_gb_hour
   return payload
@@ -245,6 +250,7 @@ class AwsDpbEmrTestCase(pkb_common_test_case.PkbCommonTestCase):
         (json.dumps(_EMR_SERVERLESS_CREATE_APPLICATION_RESPONSE), '', 0),
         (json.dumps(_EMR_SERVERLESS_GET_APPLICATION_RESPONSE), '', 0),
         (json.dumps(_EMR_SERVERLESS_START_JOB_RUN_RESPONSE), '', 0),
+        (json.dumps(_GetJobRunMockPayload()), '', 0),
         (json.dumps(_GetJobRunMockPayload()), '', 0),
         (
             json.dumps(

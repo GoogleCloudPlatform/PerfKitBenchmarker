@@ -905,9 +905,10 @@ class AwsDpbEmrServerless(
       job_run: _AwsDpbEmrServerlessJobRun,
       get_job_run_result: dict[Any, Any],
   ) -> _AwsDpbEmrServerlessJobRun:
-    """Parses usage metrics from an EMR s8s GetJobRun API response."""
-    resource_utilization = get_job_run_result.get('jobRun', {}).get(
-        'totalResourceUtilization', {}
+    """Parses billed usage metrics from an EMR s8s GetJobRun API response."""
+    resource_utilization = (
+        get_job_run_result.get('jobRun', {}).get('billedResourceUtilization')
+        or {}
     )
     return dataclasses.replace(
         job_run,
