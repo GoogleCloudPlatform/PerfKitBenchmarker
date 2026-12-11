@@ -804,40 +804,6 @@ class AwsDpbEmrServerless(
     result = json.loads(stdout)
     return result
 
-  def _ComputeJobRunCost(
-      self, memory_gb_hour: float, storage_gb_hour: float, vcpu_hour: float
-  ) -> dpb_service.JobCosts:
-    region_prices = aws_dpb_emr_serverless_prices.EMR_SERVERLESS_PRICES.get(
-        self.region, {}
-    )
-    memory_gb_hour_price = region_prices.get('memory_gb_hours')
-    storage_gb_hour_price = region_prices.get('storage_gb_hours')
-    vcpu_hour_price = region_prices.get('vcpu_hours')
-    if (
-        memory_gb_hour_price is None
-        or storage_gb_hour_price is None
-        or vcpu_hour_price is None
-    ):
-      return dpb_service.JobCosts()
-    vcpu_cost = vcpu_hour * vcpu_hour_price
-    memory_cost = memory_gb_hour * memory_gb_hour_price
-    storage_cost = storage_gb_hour * storage_gb_hour_price
-    return dpb_service.JobCosts(
-        total_cost=vcpu_cost + memory_cost + storage_cost,
-        compute_cost=vcpu_cost,
-        memory_cost=memory_cost,
-        storage_cost=storage_cost,
-        compute_units_used=vcpu_hour,
-        memory_units_used=memory_gb_hour,
-        storage_units_used=storage_gb_hour,
-        compute_unit_cost=vcpu_hour_price,
-        memory_unit_cost=memory_gb_hour_price,
-        storage_unit_cost=storage_gb_hour_price,
-        compute_unit_name='vCPU*hr',
-        memory_unit_name='GB*hr',
-        storage_unit_name='GB*hr',
-    )
-
   def _GetCompletedJob(self, job_run):
     """See base class."""
     return self._CallGetJobRunApi(job_run)
