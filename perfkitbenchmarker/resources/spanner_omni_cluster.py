@@ -43,6 +43,7 @@ from typing import Any
 import urllib.request
 
 from absl import flags
+from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import db_util
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import resource
@@ -114,6 +115,7 @@ _ADMIN_PASSWORD_SECRET_NAME: str = 'spanner-admin-password'
 _POD_CA_CERT_PATH: str = '/spanner/tls/ca-api.crt'
 _POD_ADMIN_PASSWORD_FILE: str = '/tmp/admin_pw.txt'
 _LOCAL_TLS_SECRETS_FILENAME: str = 'omni_tls_secrets.json'
+_LOCAL_CA_CERT_FILENAME: str = 'spanner_omni_ca_api.crt'
 _LOCAL_LICENSE_FILENAME: str = 'spanner_omni_license.bin'
 _LOCAL_ADMIN_PASSWORD_FILENAME: str = 'spanner_omni_admin_pw.txt'
 _LOCAL_ADMIN_SECRET_FILENAME: str = 'spanner_omni_admin_secret.json'
@@ -129,6 +131,8 @@ _CLI_TARBALL_URL_TEMPLATE: str = (
 )
 _CLIENT_CLI_DIR: str = '/tmp/spanner_omni_cli'
 _CLIENT_TLS_DIR: str = '/tmp/omni_tls'
+_CA_CERT_KEY: str = 'ca-api.crt'
+_CLIENT_CA_CERT_FILE: str = f'{_CLIENT_TLS_DIR}/{_CA_CERT_KEY}'
 _CLIENT_TLS_SECRETS_FILE: str = f'{_CLIENT_TLS_DIR}/tls_secrets.json'
 _CLIENT_TRUSTSTORE_PATH: str = '/tmp/omni_tls/truststore.jks'
 # Protects only the public CA certificate in the JKS truststore.
@@ -374,8 +378,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   Attributes:
     spec: The `SpannerOmniClusterSpec`.
     container_cluster: The Kubernetes cluster hosting Spanner Omni.
-    client_vm: The client VM running the Spanner CLI (for certificates) and
-      PGAdapter; attached by `SetVms` from the `client_vm_group` VM group.
+    client_vm: Primary client VM (runs Spanner CLI and PGAdapter).
+    client_vms_query_tools: Per-VM query tools.
     database_name: The PostgreSQL-dialect database created or restored.
     omni_version: The resolved Spanner Omni release version tag.
     pod_endpoints: Sorted `(pod_name, pod_ip)` tuples of the Spanner pods; the
@@ -403,8 +407,6 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     super().__init__()
     self.spec = omni_spec
     self.container_cluster = cluster
-    # 1:1 with attached client VMs; list matches `BaseRelationalDb` so future
-    # multi-client-VM support keeps the same contract (`SetVms` enforces 1 VM).
     self.client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
     self.database_name = omni_spec.database_name
     self.omni_version: str | None = omni_spec.version
@@ -413,31 +415,26 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     self.spanner_restored: bool = False
     self.restore_duration_sec: float | None = None
     self._admin_password: str | None = None
+    self._ca_cert_pem: bytes | None = None
     self._bound_pv_names: list[str] = []
     self._client_vm_states: dict[str, _ClientVmState] = {}
 
   def SetVms(
       self, vm_groups: dict[str, list[virtual_machine.BaseVirtualMachine]]
   ) -> None:
-    """Attaches the client VM from the spec's `client_vm_group` VM group.
+    """Attaches client VMs from the spec's `client_vm_group` VM group.
 
     Args:
       vm_groups: The benchmark's VM groups, keyed by group name.
 
     Raises:
-      errors.Config.InvalidValue: If the client VM group is missing, empty, or
-        contains more than one VM.
+      errors.Config.InvalidValue: If the client VM group is missing or empty.
     """
     group_name = self.spec.client_vm_group
     client_vms = vm_groups.get(group_name)
     if not client_vms:
       raise errors.Config.InvalidValue(
           f'spanner_omni_cluster requires the {group_name!r} vm_group.'
-      )
-    if len(client_vms) > 1:
-      raise errors.Config.InvalidValue(
-          f'spanner_omni_cluster only supports 1 VM in {group_name!r}; got'
-          f' {len(client_vms)}.'
       )
     self.client_vms_query_tools = [
         SpannerOmniPostgresQueryTools(vm, self) for vm in client_vms
@@ -450,7 +447,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
 
   @property
   def client_vms(self) -> list[virtual_machine.BaseVirtualMachine]:
-    """Client VMs attached by `SetVms` (1:1 with `client_vms_query_tools`)."""
+    """Client VMs attached by `SetVms`."""
     return [qt.vm for qt in self.client_vms_query_tools]
 
   @property
@@ -465,7 +462,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
 
   @property
   def client_vm(self) -> virtual_machine.BaseVirtualMachine:
-    """The client VM attached by `SetVms`.
+    """The primary client VM attached by `SetVms`.
 
     Raises:
       errors.Resource.CreationError: If `SetVms` has not attached a client VM.
@@ -473,11 +470,11 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     return self.client_vm_query_tools.vm
 
   def __getstate__(self) -> dict[str, Any]:
-    # Never pickle the admin password; it is re-read from the Kubernetes
-    # Secret when needed in a later stage. `_ClientVmState.__getstate__` keeps
-    # `tools_installed` and resets `hosts_configured` / `password_pushed`.
+    # Omit admin password and CA cert PEM so they are re-read from K8s Secrets
+    # on unpickle.
     state = self.__dict__.copy()
     state['_admin_password'] = None
+    state['_ca_cert_pem'] = None
     return state
 
   @classmethod
@@ -774,7 +771,11 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       self._RestoreDatabaseFromBackup(self.database_name)
     else:
       self.CreateDatabase(self.database_name)
-    self.client_vm_query_tools.InstallPackages()
+    if len(self.client_vms_query_tools) > 1:
+      self._GetCaCertPem()
+    background_tasks.RunThreaded(
+        lambda qt: qt.InstallPackages(), self.client_vms_query_tools
+    )
 
   def _DeleteResource(self) -> None:
     """Deletes Spanner Omni without failing the rest of the teardown.
@@ -911,6 +912,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         'omni_pgadapter_version': _PGADAPTER_VERSION,
         'omni_restored_from_backup': self.spanner_restored,
         'omni_run_analyze': self.spec.run_analyze,
+        'omni_client_vm_count': len(self.client_vms_query_tools),
     })
     optional_metadata = {
         'omni_cluster_machine_type': self.cluster_machine_type,
@@ -999,6 +1001,38 @@ class BaseSpannerOmniCluster(resource.BaseResource):
           ignore_failure=True,
       )
 
+  def _ReadK8sSecretKey(self, secret_name: str, key: str) -> bytes:
+    """Reads and base64-decodes `key` from a K8s Secret in `NAMESPACE`."""
+    escaped_key = key.replace('.', r'\.')
+    stdout, _, _ = kubectl.RunRetryableKubectlCommand(
+        [
+            'get',
+            'secret',
+            secret_name,
+            '-n',
+            NAMESPACE,
+            '-o',
+            f'jsonpath={{.data.{escaped_key}}}',
+        ],
+        timeout=_KUBECTL_DEFAULT_TIMEOUT_SEC,
+        suppress_logging=True,
+    )
+    encoded = stdout.strip()
+    if not encoded:
+      raise errors.Resource.CreationError(
+          f'Kubernetes Secret {secret_name!r} in namespace {NAMESPACE!r} is'
+          f' missing {key}.'
+      )
+    return base64.b64decode(encoded)
+
+  def _GetCaCertPem(self) -> bytes:
+    """Returns the Omni API CA cert PEM, reading the K8s Secret if needed."""
+    if self._ca_cert_pem is None:
+      self._ca_cert_pem = self._ReadK8sSecretKey(
+          _TLS_SECRET_NAME, _CA_CERT_KEY
+      )
+    return self._ca_cert_pem
+
   def _CreateAdminPasswordSecret(self) -> None:
     """Generates a random admin password and stores it in a K8s Secret."""
     self._admin_password = db_util.GenerateRandomDbPassword()
@@ -1037,20 +1071,9 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   def _GetAdminPassword(self) -> str:
     """Returns the admin password, reading the K8s Secret if not cached."""
     if self._admin_password is None:
-      stdout, _, _ = kubectl.RunRetryableKubectlCommand(
-          [
-              'get',
-              'secret',
-              _ADMIN_PASSWORD_SECRET_NAME,
-              '-n',
-              NAMESPACE,
-              '-o',
-              'jsonpath={.data.password}',
-          ],
-          timeout=_KUBECTL_DEFAULT_TIMEOUT_SEC,
-          suppress_logging=True,
-      )
-      self._admin_password = base64.b64decode(stdout.strip()).decode('utf-8')
+      self._admin_password = self._ReadK8sSecretKey(
+          _ADMIN_PASSWORD_SECRET_NAME, 'password'
+      ).decode('utf-8')
     return self._admin_password
 
   def _GetReadyPodEndpoints(self) -> list[tuple[str, str]]:
@@ -1191,10 +1214,10 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     """
     endpoints = self._GetReadyPodEndpoints()
     if endpoints != self.pod_endpoints:
-      for state in self._client_vm_states.values():
+      self.pod_endpoints = endpoints
+      for state in list(self._client_vm_states.values()):
         state.hosts_configured = False
-    self.pod_endpoints = endpoints
-    return self.pod_endpoints
+    return list(self.pod_endpoints)
 
   # ---------------------------------------------------------------------------
   # Spanner Omni CLI helpers (run inside a Spanner pod via `kubectl exec`).
@@ -1707,6 +1730,34 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   # Client VM helpers (PGAdapter and pod routing).
   # ---------------------------------------------------------------------------
 
+  def _PushClientTlsFile(
+      self,
+      client_vm: virtual_machine.BaseVirtualMachine,
+      local_filename: str,
+      remote_path: str,
+      content: str | bytes,
+  ) -> None:
+    """Writes `content` to an owner-only file under `_CLIENT_TLS_DIR`."""
+    client_vm.RemoteCommand(
+        f'mkdir -p {_CLIENT_TLS_DIR} && chmod 700 {_CLIENT_TLS_DIR} && '
+        f'install -m 600 /dev/null {remote_path}'
+    )
+    with _PrivateTempFile(local_filename, content) as local_path:
+      client_vm.PushFile(local_path, remote_path)
+
+  def _EnsureCaCertOnClient(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Ensures `_CLIENT_CA_CERT_FILE` exists on secondary client VMs."""
+    if client_vm is self.client_vm:
+      return
+    self._PushClientTlsFile(
+        client_vm,
+        _LOCAL_CA_CERT_FILENAME,
+        _CLIENT_CA_CERT_FILE,
+        self._GetCaCertPem(),
+    )
+
   def InstallClientTools(
       self, client_vm: virtual_machine.BaseVirtualMachine
   ) -> None:
@@ -1722,9 +1773,10 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       installed_packages = getattr(client_vm, '_installed_packages', None)
       if installed_packages is not None:
         installed_packages.add('pgadapter')
+    self._EnsureCaCertOnClient(client_vm)
     client_vm.RemoteCommand(
         f'rm -f {_CLIENT_TRUSTSTORE_PATH} && keytool -importcert -alias'
-        f' spanner-omni-ca -file {_CLIENT_TLS_DIR}/ca-api.crt -keystore'
+        f' spanner-omni-ca -file {_CLIENT_CA_CERT_FILE} -keystore'
         f' {_CLIENT_TRUSTSTORE_PATH} -storepass {_CLIENT_TRUSTSTORE_PASSWORD}'
         ' -noprompt'
     )
@@ -1736,14 +1788,15 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     """Maps pod and Service LoadBalancer hostnames in `/etc/hosts`."""
     if not self.pod_endpoints:
       self.WaitForPodsReady()
+    endpoints = list(self.pod_endpoints)
+    lb_ip = self.load_balancer_ip
     host_lines = [_HOSTS_MARKER_BEGIN]
-    for pod_name, pod_ip in self.pod_endpoints:
+    for pod_name, pod_ip in endpoints:
       pod_fqdn = f'{pod_name}.pod.{NAMESPACE}'
       host_lines.append(f'{pod_ip} {pod_fqdn} {pod_fqdn}.svc.cluster.local')
-    if self.load_balancer_ip:
+    if lb_ip:
       host_lines.append(
-          f'{self.load_balancer_ip} {_SERVICE_FQDN}'
-          f' {_SERVICE_FQDN}.cluster.local'
+          f'{lb_ip} {_SERVICE_FQDN} {_SERVICE_FQDN}.cluster.local'
       )
     host_lines.append(_HOSTS_MARKER_END)
     hosts_block = '\n'.join(host_lines)
@@ -1755,7 +1808,8 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         f"printf '%s\\n' {shlex.quote(hosts_block)} >> \"$tmp\" && "
         'sudo tee /etc/hosts < "$tmp" > /dev/null'
     )
-    self._GetClientVmState(client_vm).hosts_configured = True
+    if self.pod_endpoints == endpoints and self.load_balancer_ip == lb_ip:
+      self._GetClientVmState(client_vm).hosts_configured = True
 
   def _PushAdminPasswordFile(
       self, client_vm: virtual_machine.BaseVirtualMachine
@@ -1773,14 +1827,12 @@ class BaseSpannerOmniCluster(resource.BaseResource):
           'Spanner Omni admin password contains characters unsupported in'
           ' PGAdapter JDBC properties.'
       )
-    client_vm.RemoteCommand(
-        f'mkdir -p {_CLIENT_TLS_DIR} && '
-        f'install -m 600 /dev/null {_CLIENT_ADMIN_PASSWORD_FILE}'
+    self._PushClientTlsFile(
+        client_vm,
+        _LOCAL_ADMIN_PASSWORD_FILENAME,
+        _CLIENT_ADMIN_PASSWORD_FILE,
+        password,
     )
-    with _PrivateTempFile(
-        _LOCAL_ADMIN_PASSWORD_FILENAME, password
-    ) as password_path:
-      client_vm.PushFile(password_path, _CLIENT_ADMIN_PASSWORD_FILE)
     state.password_pushed = True
 
   def StopPgAdapter(

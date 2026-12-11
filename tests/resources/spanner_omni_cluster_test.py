@@ -1368,6 +1368,31 @@ class CliTest(SpannerOmniClusterTestBase):
     self.assertEqual(unpickled._GetAdminPassword(), 'From-Secret-1')
     mock_kubectl.assert_called_once()
 
+  def testPickleStateDropsCaCertPem(self):
+    ca_pem_from_secret = (
+        b'-----BEGIN CERTIFICATE-----\nFROM_SECRET\n-----END CERTIFICATE-----\n'
+    )
+    mock_kubectl = self._MockKubectl(
+        return_value=(
+            base64.b64encode(ca_pem_from_secret).decode('ascii'),
+            '',
+            0,
+        )
+    )
+    cached_ca_pem = (
+        b'-----BEGIN CERTIFICATE-----\nCACHED\n-----END CERTIFICATE-----\n'
+    )
+    cluster = self._NewCluster()
+    cluster.container_cluster = None  # pyrefly: ignore[bad-assignment]
+    dummy_vm = _PicklableDummyVm()
+    cluster.SetVms({'clients': [dummy_vm]})  # pyrefly: ignore[bad-argument-type]
+    cluster._ca_cert_pem = cached_ca_pem
+    unpickled = pickle.loads(pickle.dumps(cluster))  # pylint: disable=g-unsafe-pickle-load
+    self.assertIsNone(unpickled._ca_cert_pem)
+    self.assertEqual(cluster._ca_cert_pem, cached_ca_pem)
+    self.assertEqual(unpickled._GetCaCertPem(), ca_pem_from_secret)
+    mock_kubectl.assert_called_once()
+
   def testFirstPodNameRaisesWhenEndpointsNotInitialized(self):
     cluster = self._NewCluster(prepared=False)
     with self.assertRaisesRegex(
@@ -2199,12 +2224,70 @@ class ClientTest(SpannerOmniClusterTestBase):
     cluster.StartPgAdapter(self.mock_client_vm, 'sb test', sessions=6000)
     self.assertIn(';minSessions=6000;maxSessions=6000', self._StartCommand())
 
-  def testSetVmsRejectsMultipleClientVms(self):
+  def testPostCreateSetsUpMultipleClientVmsAndPushesCaCertToSecondaries(self):
+    second_vm = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True, spec_set=False
+    )
+    second_vm.name = 'pkb-client-1'
+    second_vm.zone = 'us-central1-a'
+    second_vm.machine_type = 'n2-standard-16'
+    second_vm.created = True
+    second_vm.deleted = False
+    second_vm.install_packages = True
+    second_vm._installed_packages = set()
+    second_vm.RemoteCommand.side_effect = (
+        self.mock_client_vm.RemoteCommand.side_effect
+    )
+    second_vm.RemoteCommandWithReturnCode.side_effect = (
+        self.mock_client_vm.RemoteCommandWithReturnCode.side_effect
+    )
+
     cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
-    with self.assertRaisesRegex(
-        errors.Config.InvalidValue, 'only supports 1 VM'
+    cluster.SetVms({'clients': [self.mock_client_vm, second_vm]})
+    cluster.pod_endpoints = [('spanner-a-rt-0', '10.68.0.5')]
+    cluster._admin_password = 'generated-password'
+    ca_pem = b'-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n'
+    self.mock_kubectl.return_value = (
+        base64.b64encode(ca_pem).decode('ascii'),
+        '',
+        0,
+    )
+
+    self.assertEqual(cluster.client_vms, [self.mock_client_vm, second_vm])
+    self.assertEqual(cluster.GetResourceMetadata()['omni_client_vm_count'], 2)
+
+    with (
+        mock.patch.object(cluster, 'LoginSpannerCli', autospec=True),
+        mock.patch.object(cluster, 'CreateDatabase', autospec=True),
     ):
-      cluster.SetVms({'clients': [self.mock_client_vm, self.mock_client_vm]})
+      cluster._PostCreate()
+
+    self.assertEqual(
+        self.mock_client_vm.Install.call_args_list,
+        [mock.call('postgres_client')],
+    )
+    self.assertEqual(
+        second_vm.Install.call_args_list, [mock.call('postgres_client')]
+    )
+    self.assertEqual(
+        [c.args[1] for c in self.mock_client_vm.PushFile.call_args_list],
+        ['/tmp/omni_tls/admin_pw.txt'],
+    )
+    self.assertEqual(
+        [c.args[1] for c in second_vm.PushFile.call_args_list],
+        ['/tmp/omni_tls/ca-api.crt', '/tmp/omni_tls/admin_pw.txt'],
+    )
+    self.assertTrue(
+        any(
+            'keytool -importcert' in c.args[0]
+            for c in second_vm.RemoteCommand.call_args_list
+        )
+    )
+    self.assertEqual(cluster._GetCaCertPem(), ca_pem)
+    self.mock_kubectl.assert_called_once()
+    self.assertIn(
+        r'jsonpath={.data.ca-api\.crt}', self.mock_kubectl.call_args.args[0]
+    )
 
   def testQueryToolsConnect(self):
     cluster = self._NewCluster()
