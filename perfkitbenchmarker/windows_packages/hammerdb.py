@@ -149,6 +149,7 @@ def SetupConfig(
     password: str,
     user: str,
     is_managed_azure: bool,
+    skip_build: bool = False,
 ):
   """Sets up the necessary scripts on the VM with the necessary parameters."""
   db_engine = sql_engine_utils.GetDbEngineType(db_engine)
@@ -188,10 +189,15 @@ def SetupConfig(
     )
     script.Install(vm, script_parameters)
 
-  # Run all the build script or scripts before actual run phase
-  for script in windows_scripts:
-    if script.script_type == linux_hammerdb.BUILD_SCRIPT_TYPE:
-      script.Run(vm, timeout=linux_hammerdb.HAMMERDB_BUILD_TIMEOUT.value + 600)
+  if skip_build:
+    return
+  else:
+    # Run all the build script or scripts before actual run phase
+    for script in windows_scripts:
+      if script.script_type == linux_hammerdb.BUILD_SCRIPT_TYPE:
+        script.Run(
+            vm, timeout=linux_hammerdb.HAMMERDB_BUILD_TIMEOUT.value + 600
+        )
 
 
 def ConfigureRunScript(

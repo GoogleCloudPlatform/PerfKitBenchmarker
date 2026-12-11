@@ -226,6 +226,30 @@ class HammerdbcliBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
         mock.call('CREATE DATABASE [tpch];'),
     ])
 
+  def testSetupConfigSkipBuildInstallsRunScriptWithoutRunningBuild(self):
+    vm = mock.Mock()
+    mock_install = self.enter_context(
+        mock.patch.object(hammerdb.WindowsHammerDbTclScript, 'Install')
+    )
+    mock_run = self.enter_context(
+        mock.patch.object(hammerdb.WindowsHammerDbTclScript, 'Run')
+    )
+
+    hammerdb.SetupConfig(
+        vm,
+        'sqlserver',
+        'tpc_c',
+        '10.0.0.2',
+        1433,
+        'dummy_val',
+        'sa',
+        False,
+        skip_build=True,
+    )
+
+    self.assertGreaterEqual(mock_install.call_count, 2)
+    mock_run.assert_not_called()
+
 
 if __name__ == '__main__':
   unittest.main()

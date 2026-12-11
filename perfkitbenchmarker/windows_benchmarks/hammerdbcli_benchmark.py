@@ -140,9 +140,9 @@ def GetConfig(user_config):
   return config
 
 
-def CheckPrerequisites(_):
-  """Verifies that benchmark flags is correct."""
-  linux_hammerdb.CheckPrerequisites(_)
+def CheckPrerequisites(benchmark_config):
+  """Verifies that benchmark flags and configuration are valid."""
+  linux_hammerdb.CheckPrerequisites(benchmark_config)
   if (
       hammerdb.HAMMERDB_OPTIMIZED_SERVER_CONFIGURATION.value
       != hammerdb.NON_OPTIMIZED
@@ -200,22 +200,26 @@ def Prepare(benchmark_spec):
             timeout=60 * 20,
         )
 
+      use_db_backup = False
+
       is_azure = FLAGS.cloud == 'Azure' and FLAGS.use_managed_db
-      if (
-          benchmark_spec.relational_db.spec.high_availability
-          and benchmark_spec.relational_db.spec.high_availability_type == 'AOAG'
-      ):
-        db.client_vm_query_tools.IssueSqlCommand("""CREATE DATABASE [{0}];
-            BACKUP DATABASE [{0}] TO DISK = 'F:\\Backup\\{0}.bak';
-            ALTER AVAILABILITY GROUP [{1}] ADD DATABASE [{0}];
-            """.format(db_name, sql_engine_utils.SQLSERVER_AOAG_NAME))
-      elif is_azure and (
-          hammerdb.HAMMERDB_SCRIPT.value in ('tpc_c', 'tpc_h')
-      ):
-        # Create the database first only Azure requires creating the database.
-        db.client_vm_query_tools.IssueSqlCommand(
-            f'CREATE DATABASE [{db_name}];'
-        )
+      if not use_db_backup:
+        if (
+            benchmark_spec.relational_db.spec.high_availability
+            and benchmark_spec.relational_db.spec.high_availability_type
+            == 'AOAG'
+        ):
+          db.client_vm_query_tools.IssueSqlCommand("""CREATE DATABASE [{0}];
+              BACKUP DATABASE [{0}] TO DISK = 'F:\\Backup\\{0}.bak';
+              ALTER AVAILABILITY GROUP [{1}] ADD DATABASE [{0}];
+              """.format(db_name, sql_engine_utils.SQLSERVER_AOAG_NAME))
+        elif is_azure and (
+            hammerdb.HAMMERDB_SCRIPT.value in ('tpc_c', 'tpc_h')
+        ):
+          # Create the database first only Azure requires creating the database.
+          db.client_vm_query_tools.IssueSqlCommand(
+              f'CREATE DATABASE [{db_name}];'
+          )
 
       hammerdb.SetupConfig(
           vm,
@@ -226,6 +230,7 @@ def Prepare(benchmark_spec):
           db.spec.database_password,
           db.spec.database_username,
           is_azure,
+          skip_build=use_db_backup,
       )
 
       # SQL Server exhibits better performance when restarted after prepare step
@@ -233,6 +238,15 @@ def Prepare(benchmark_spec):
         db.RestartDatabase()
       break
     except retryable_exceptions as e:  # pylint: disable=broad-exception-caught
+      if isinstance(
+          e,
+          (
+              errors.Config.MissingOption,
+              errors.Setup.InvalidConfigurationError,
+              errors.Setup.InvalidFlagConfigurationError,
+          ),
+      ):
+        raise
       if tries >= max_retries - 1:
         raise e
       else:
