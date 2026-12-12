@@ -66,11 +66,23 @@ def PreconditionDisk(
   logging.info('Prefilling disk with FIO...')
 
   # Unmount the disk before running blkdiscard to avoid "Device or resource
-  # busy" error.
-  # Striped disk mounted at both DATA_DIR and /mnt/md0
+  # busy" error. When --num_striped_disks is smaller than the VM's attached
+  # local SSD count (e.g. 1 on a 4-LSSD c4a VM), PKB mounts each remaining
+  # local SSD on top of the same mount_point, so peel off all stacked mounts
+  # before discarding blocks.
   logging.info('Unmounting disk for raw FIO prefill...')
-  vm.RemoteCommand(f'sudo umount -l {disk.mount_point}', ignore_failure=True)
-  vm.RemoteCommand(f'sudo umount -l {device_path}', ignore_failure=True)
+  if disk.mount_point:
+    quoted_mount_point = shlex.quote(disk.mount_point)
+    while True:
+      _, _, retcode = vm.RemoteCommandWithReturnCode(
+          f'sudo mountpoint -q {quoted_mount_point}',
+          ignore_failure=True,
+      )
+      if retcode != 0:
+        break
+      vm.RemoteCommand(f'sudo umount -l {quoted_mount_point}')
+  quoted_device_path = shlex.quote(device_path)
+  vm.RemoteCommand(f'sudo umount -l {quoted_device_path}', ignore_failure=True)
 
   logging.info('Discarding blocks on disk %s...', device_path)
   vm.RemoteCommand(f'sudo blkdiscard -f {device_path}')

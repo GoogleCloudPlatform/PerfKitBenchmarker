@@ -1258,6 +1258,66 @@ class CassandraStressLssdBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
 
     mock_restore.assert_not_called()
 
+  def test_precondition_disk_unmounts_stacked_mounts_before_blkdiscard(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    scratch_disk = mock.MagicMock()
+    scratch_disk.mount_point = '/scratch'
+    scratch_disk.GetDevicePath.return_value = '/dev/nvme0n1'
+    server_vm.scratch_disks = [scratch_disk]
+    server_vm.RemoteCommandWithReturnCode.side_effect = [
+        ('', '', 0),
+        ('', '', 0),
+        ('', '', 0),
+        ('', '', 1),
+    ]
+    server_vm.RobustRemoteCommand.return_value = ('fio summary', '')
+
+    lssd_workloads_util.PreconditionDisk(server_vm)
+
+    self.assertEqual(
+        server_vm.RemoteCommandWithReturnCode.call_args_list,
+        [
+            mock.call('sudo mountpoint -q /scratch', ignore_failure=True),
+            mock.call('sudo mountpoint -q /scratch', ignore_failure=True),
+            mock.call('sudo mountpoint -q /scratch', ignore_failure=True),
+            mock.call('sudo mountpoint -q /scratch', ignore_failure=True),
+        ],
+    )
+    self.assertEqual(
+        server_vm.RemoteCommand.call_args_list,
+        [
+            mock.call('sudo umount -l /scratch'),
+            mock.call('sudo umount -l /scratch'),
+            mock.call('sudo umount -l /scratch'),
+            mock.call('sudo umount -l /dev/nvme0n1', ignore_failure=True),
+            mock.call('sudo blkdiscard -f /dev/nvme0n1'),
+        ],
+    )
+    server_vm.RobustRemoteCommand.assert_called_once_with(
+        'sudo fio --ioengine=libaio --direct=1 --rw=write --bs=1M '
+        '--iodepth=64 --size=100% --group_reporting '
+        '--name=precondition --filename=/dev/nvme0n1'
+    )
+
+  def test_precondition_disk_skips_mount_point_loop_when_mount_point_none(self):
+    server_vm = self._CreateTestVm('server-0', '10.0.0.1')
+    scratch_disk = mock.MagicMock()
+    scratch_disk.mount_point = None
+    scratch_disk.GetDevicePath.return_value = '/dev/nvme0n1'
+    server_vm.scratch_disks = [scratch_disk]
+    server_vm.RobustRemoteCommand.return_value = ('fio summary', '')
+
+    lssd_workloads_util.PreconditionDisk(server_vm)
+
+    server_vm.RemoteCommandWithReturnCode.assert_not_called()
+    self.assertEqual(
+        server_vm.RemoteCommand.call_args_list,
+        [
+            mock.call('sudo umount -l /dev/nvme0n1', ignore_failure=True),
+            mock.call('sudo blkdiscard -f /dev/nvme0n1'),
+        ],
+    )
+
   def test_fill_disk_to_occupancy_writes_aligned_fio_pad_file(self):
     server_vm = self._CreateTestVm('server-0', '10.0.0.1')
     scratch_disk = mock.MagicMock()
