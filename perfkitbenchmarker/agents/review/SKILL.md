@@ -83,6 +83,17 @@ rules and report any violations as findings.
     allocations, or performance of existing workloads across the board
     unless explicitly intended. Gate invasive or experimental provider
     behaviors behind flags.
+-   **Keep One-Time Setup Out of `Run`:** Perform one-time setup, installation,
+    and firewall/port configuration (e.g., `AllowPort`) in `Prepare()` rather
+    than `Run()`, so `Run()` focuses strictly on executing and measuring the
+    workload and remains safe for repeated `--run_stage=run` executions.
+-   **Use PKB's `data/` Directory and Data API for Scripts and Templates:**
+    Place non-trivial scripts, SQL files, and templates in PKB's `data/`
+    directory and transfer or render them with PKB's data API
+    (`data.ResourcePath`, `vm.PushDataFile`, `vm.RenderTemplate`,
+    `vm_util.WriteTemporaryFile`) rather than creating ad-hoc script
+    directories, inlining large multi-statement scripts in Python, or rolling
+    custom tempfile handling.
 -   **Atomic CLs & Split Opportunistic Fixes:** Split large, multi-concern
     changes into smaller, self-contained CLs (e.g., separating client VM
     scripts, orchestration glue, and scheduling). Do not bundle
@@ -202,7 +213,10 @@ rather than diverging unless there is a strong reason to differ:
     use defensive fallbacks such as `or []` or `or ''` for required values or
     inputs already validated in `CheckPrerequisites`; use explicit `assert`
     checks (or direct access) so missing or invalid state fails immediately
-    instead of turning into a silent no-op or downstream failure.
+    instead of turning into a silent no-op or downstream failure. Validate
+    capacity, headroom, and resource prerequisites before expensive provisioning
+    or data-preloading phases (using a fast pre-check when full setup is slow)
+    so invalid runs fail immediately rather than after hours of setup.
 -   **Strict Execution Rules:** Use `raise_on_failure=False` with caution, as
     generally we should fail (see also "Fail Fast"). Some patterns that are a
     good use for `raise_on_failure=False`:
@@ -258,25 +272,37 @@ rather than diverging unless there is a strong reason to differ:
     lists or tuples (e.g., error markers or allowlists), repository URLs (e.g.
     Git clone URLs), and static file paths into module-level uppercase
     constants.
--   **No Boilerplate No-Op Functions:** Do not define empty or no-op functions
-    (such as a `Cleanup` function that only executes `del vm`) when no teardown
-    or resource cleanup is actually performed.
--   **Docstring Code Formatting:** Format code symbols, class names, and
-    function references inside docstrings with backticks (e.g.
+-   **Skip Unnecessary In-VM Cleanup and No-Op Boilerplate:** Benchmarks do not
+    need to kill processes or delete temporary files on benchmark VMs in
+    `Cleanup()`, since PKB deletes the VMs after the run; only implement
+    `Cleanup()` when tearing down external or shared state or freeing up
+    licenses. Do not define empty or no-op functions (such as a `Cleanup`
+    function that only executes `del vm`) when no teardown or resource cleanup
+    is actually performed.
+-   **Self-Contained Google-Style Docstrings:** Non-trivial functions must
+    include Google-style docstrings (`Args:`, `Returns:`, `Raises:`) with enough
+    detail to call them without reading the implementation, including
+    documenting the keys of returned dictionaries. Format code symbols, class
+    names, and function references inside docstrings with backticks (e.g.,
     `` `base_benchmark.Prepare` ``) for clarity and readability.
 -   **Concise, High-Signal Inline Comments:** Keep code and configuration
     comments brief and focused on non-obvious rationale. Flag verbose multi-line
     explanations, comments that restate obvious code or config names, inline
     copies of external tool documentation, low-level implementation details
     stuffed into top-level module docstrings, business-decision writeups (which
-    belong outside the code), and comments in `third_party` files referencing
-    downstream-only scenarios that cannot occur in PKB. When non-default tuning
-    parameters (e.g., I/O capacities, cache limits, or `ulimit` overrides) or
-    non-obvious service restart sequences genuinely warrant explanation, suggest
-    a brief one-line comment as a non-blocking, resolved note (no action
-    required).
+    belong outside the code), rejected design alternatives or review-discussion
+    history (which belong in CL comments), and comments in `third_party` files
+    referencing downstream-only scenarios that cannot occur in PKB. When
+    non-default tuning parameters (e.g., I/O capacities, cache limits, or
+    `ulimit` overrides) or non-obvious service restart sequences genuinely
+    warrant explanation, suggest a brief one-line comment as a non-blocking,
+    resolved note (no action required).
 -   **Memoization:** Implement `@functools.lru_cache` for repetitive operations.
--   **Type Hinting:** Pytype annotations are mandatory.
+-   **Type Hinting:** Pytype annotations are mandatory; use concrete types
+    (e.g., `flags.FlagValues`) rather than `Any` whenever the type is known.
+-   **Prefer Early-Return Guard Clauses:** Invert preconditions at the start of
+    a function into early-return guard clauses (e.g., `if skip_build: return`)
+    rather than wrapping the main body in a nested `if` block.
 -   **Prefer Direct Attribute Access Over `getattr`:** Avoid `getattr` when the
     attribute is statically defined on a base class or spec interface. Instead,
     guard optional containers or sub-specs with explicit `if` checks and access
@@ -309,7 +335,10 @@ rather than diverging unless there is a strong reason to differ:
     values are never acceptable in `third_party`. Similarly, never hardcode
     static passwords in runtime benchmark or resource code; generate ephemeral
     per-run credentials using existing utilities (e.g.,
-    `db_util.GenerateRandomDbPassword()`).
+    `db_util.GenerateRandomDbPassword()`). When a resource holds runtime
+    credentials, passwords, or TLS certificates in memory, omit them from
+    pickled state in `__getstate__` (re-reading them from the secret store on
+    unpickle if needed).
 -   **Prefer Future-Proof Rules and Legacy Allowlists Over Hardcoded Modern
     Lists:** Avoid hardcoding allowlists of modern machine families or specific
     software versions that require manual updates on every new release. Prefer
@@ -335,12 +364,25 @@ rather than diverging unless there is a strong reason to differ:
 ## 6. Performance Metrics
 
 -   **Metadata Reporting:** Variations MUST be reported in `Sample.metadata`.
+-   **Flat, Query-Friendly Metadata Keys:** Store distinct parameters and tuning
+    values as separate top-level keys in `Sample.metadata` rather than packing
+    multiple flags or arguments into a single unparsed string or list, so
+    downstream SQL analysis can filter and group by them directly.
 
 ## 7. Testing & Validation
 
 -   **End-to-End Benchmark Verification:** Unit test coverage in PKB is often
     limited; check that non-trivial or provider-level changes document a
     verified end-to-end benchmark run in the `TESTED=` field.
+-   **Extract and Unit-Test Output Parsing and Pure Helpers:** Extract
+    command/stdout parsing and non-trivial pure helper logic into standalone
+    functions and cover them with focused unit tests using realistic sample
+    output strings.
+-   **Focused, Refactor-Resilient Unit Tests:** Keep each test method focused on
+    a single behavior (typically 1-3 assertions), avoid loops with conditional
+    assertions inside tests (prefer parameterized tests, `subTest`, or direct
+    value/dict equality), and use `mock.patch.object` on imported modules rather
+    than patching by string path.
 -   **Avoid Low-Value Mock-Only Unit Tests:** Do not add unit tests that mock
     out the unit's own internal helper methods solely to assert call order or
     wiring without exercising real behavior, parsing, or state transitions. Such
