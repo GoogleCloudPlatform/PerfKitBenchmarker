@@ -672,6 +672,68 @@ class KubernetesAiInferenceBenchmarkTest(
     ]
     self.assertEqual(results, expected_results)
 
+  def test_get_model_load_time_skips_unmonitored_hpa_pod(self):
+    first_call_logs = """22:17:30 Starting to load model /data/models/llama3-8b-hf...
+    22:17:52 Model loading took 14.9596 GiB and 21.619846 seconds
+    22:19:00 Starting vLLM API server on http://0.0.0.0:8000
+    """
+    startup_event = kubernetes_events.KubernetesEvent(
+        resource=kubernetes_events.KubernetesEventResource(
+            kind='Pod',
+            name='pod1',
+        ),
+        reason='Started',
+        message='Container started',
+        type='Normal',
+        timestamp=datetime.datetime(
+            2025, 7, 18, 22, 17, 1, tzinfo=tz
+        ).timestamp(),
+    )
+    mock_k8s_server = self._create_mock_k8s_server(hpa_enabled=True)
+    mock_k8s_server.app_selector = 'vllm_inference_server'
+    mock_k8s_server.cluster.GetEvents.return_value = [startup_event]
+    mock_k8s_server.GetStartupLogsFromPod.side_effect = [
+        first_call_logs,
+        None,
+    ]
+    with mock.patch.object(
+        kubernetes_commands,
+        'GetResourceMetadataByName',
+        return_value=['pod1', 'pod2'],
+    ):
+      results = kubernetes_ai_inference_benchmark.GetVLLMModelLoadTime(
+          mock_k8s_server
+      )
+    fake_timestamp = mock_k8s_server.model_load_timestamp
+    metadata = {
+        'hpa_enabled': True,
+        'num_pods': 1,
+    }
+    expected_results = [
+        sample.Sample(
+            'ai_inference_container_init_time',
+            29.0,
+            'seconds',
+            metadata,
+            fake_timestamp,
+        ),
+        sample.Sample(
+            'ai_inference_storage_model_load_time',
+            22.0,
+            'seconds',
+            metadata,
+            fake_timestamp,
+        ),
+        sample.Sample(
+            'ai_inference_post_model_load_to_start_time',
+            68.0,
+            'seconds',
+            metadata,
+            fake_timestamp,
+        ),
+    ]
+    self.assertEqual(results, expected_results)
+
 
 if __name__ == '__main__':
   unittest.main()

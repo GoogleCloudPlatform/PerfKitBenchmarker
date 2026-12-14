@@ -133,13 +133,15 @@ class BaseWGServingInferenceServer(
     if spec.static_inference_server is not None:
       self._InitializeUserManagedStateIfSpecified(spec.static_inference_server)
 
-  def GetStartupLogsFromPod(self, pod_name: str) -> str:
-    """Returns the inference server logs from the pod."""
-    if self._monitor_future_map[pod_name]:
-      pod_info = self._monitor_future_map[pod_name].result()
-      if pod_info:
-        return pod_info.pod_startup_logs
-    raise ValueError(f'Pod {pod_name} was not found in monitor future map.')
+  def GetStartupLogsFromPod(self, pod_name: str) -> Optional[str]:
+    """Returns monitored startup logs from a pod, or None if unavailable."""
+    future = self._monitor_future_map.get(pod_name)
+    if not future:
+      return None
+    pod_info = future.result()
+    if not pod_info:
+      return None
+    return pod_info.pod_startup_logs
 
   def GetPodTimeZone(self, pod_name: str) -> str:
     """Returns the time zone of the pod."""
@@ -269,12 +271,14 @@ class BaseWGServingInferenceServer(
     """Waits for a single pod to be ready and extracts its metrics."""
     try:
       if not any(
-          condition.get('type') == 'Ready'
+          condition.get('type') == 'Ready' and condition.get('status') == 'True'
           for condition in pod_metadata.get('status', {}).get('conditions', [])
       ):
         logging.info('Waiting for pod %s to be Ready.', pod_name)
         kubernetes_commands.WaitForResource(
-            f'pod/{pod_name}', 'Ready', timeout=self.spec.deployment_timeout
+            f'pod/{pod_name}',
+            'Ready',
+            timeout=self.spec.deployment_timeout,
         )
         pod_metadata = kubernetes_commands.GetResourceMetadataByName(
             f'pod/{pod_name}', should_pre_log=False, suppress_logging=True
@@ -386,11 +390,20 @@ class BaseWGServingInferenceServer(
           workload_ready_timestamp=workload_ready_timestamp,
       )
 
-    except errors.VmUtil.IssueCommandTimeoutError:
+    except errors.VmUtil.IssueCommandTimeoutError as e:
       logging.warning(
-          'Pod %s did not become Ready for metric collection.', pod_name
+          'Pod %s did not become Ready for metric collection: %s', pod_name, e
       )
       return None
+    except errors.VmUtil.IssueCommandError as e:
+      if 'error from server (notfound)' in str(e).lower():
+        logging.warning(
+            'Pod %s disappeared before metric collection completed: %s',
+            pod_name,
+            e,
+        )
+        return None
+      raise
     except ValueError as e:
       logging.warning('Failed to collect metrics for pod %s: %s', pod_name, e)
       return None
@@ -1123,7 +1136,10 @@ class WGServingInferenceServer(BaseWGServingInferenceServer):
           'available',
           timeout=self.spec.deployment_timeout,
       )
-    except errors.VmUtil.IssueCommandError as e:
+    except (
+        errors.VmUtil.IssueCommandError,
+        errors.VmUtil.IssueCommandTimeoutError,
+    ) as e:
       failure_events = self.cluster.event_poller.GetAndLogFailureEvents()
       self.cluster.event_poller.CheckForQuotaFailure(failure_events)
       raise e

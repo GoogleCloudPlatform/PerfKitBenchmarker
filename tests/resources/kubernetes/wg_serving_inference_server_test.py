@@ -1,3 +1,4 @@
+from concurrent import futures
 import os
 import tempfile
 import unittest
@@ -5,6 +6,7 @@ from unittest import mock
 
 from absl import flags
 from absl.testing import parameterized
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import object_storage_service
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.resources.container_service import kubectl
@@ -280,7 +282,11 @@ class WgServingInferenceServerTest(pkb_common_test_case.PkbCommonTestCase):
         'status': {
             'conditions': [
                 {'type': 'PodScheduled', 'lastTransitionTime': timestamp},
-                {'type': 'Ready', 'lastTransitionTime': timestamp},
+                {
+                    'type': 'Ready',
+                    'status': 'True',
+                    'lastTransitionTime': timestamp,
+                },
             ],
             'containerStatuses': [{
                 'name': 'inference-server',
@@ -393,6 +399,98 @@ class WgServingInferenceServerTest(pkb_common_test_case.PkbCommonTestCase):
     self.server.huggingface_token = 'hf_raw_token_value'
     self.server._InjectDefaultHuggingfaceToken()
     get_storage_class_mock.assert_not_called()
+
+  def testGetStartupLogsFromPodReturnsNoneWhenUnavailable(self):
+    """Late or unready/deleted HPA pods return None instead of KeyError."""
+    self.assertIsNone(self.server.GetStartupLogsFromPod('late-hpa-pod'))
+
+    failed_future = futures.Future()
+    failed_future.set_result(None)
+    self.server._monitor_future_map['failed-pod'] = failed_future
+    self.assertIsNone(self.server.GetStartupLogsFromPod('failed-pod'))
+
+    ready_future = futures.Future()
+    ready_future.set_result(
+        wg_serving_inference_server.PodStartupMetrics(
+            pod_name='ready-pod',
+            metadata={},
+            pod_startup_logs='ready logs',
+            pod_created_timestamp=1.0,
+            pod_scheduled_timestamp=2.0,
+            container_started_timestamp=3.0,
+            workload_ready_timestamp=4.0,
+        )
+    )
+    self.server._monitor_future_map['ready-pod'] = ready_future
+    self.assertEqual(
+        self.server.GetStartupLogsFromPod('ready-pod'), 'ready logs'
+    )
+
+  def testGetStartupLogsFromPodPropagatesMonitorException(self):
+    """Exceptions raised inside _MonitorPodStartup still propagate."""
+    quota_future = futures.Future()
+    quota_future.set_exception(errors.Benchmarks.QuotaFailure('quota exceeded'))
+    self.server._monitor_future_map['quota-pod'] = quota_future
+    with self.assertRaises(errors.Benchmarks.QuotaFailure):
+      self.server.GetStartupLogsFromPod('quota-pod')
+
+  def testMonitorPodStartupWaitsWithQuotaCheckWhenNotReady(self):
+    """_MonitorPodStartup treats Ready status!='True' as unready."""
+    timestamp = '2024-01-01T00:00:00Z'
+    unready_metadata = {
+        'metadata': {'creationTimestamp': timestamp},
+        'status': {
+            'conditions': [
+                {
+                    'type': 'PodScheduled',
+                    'status': 'True',
+                    'lastTransitionTime': timestamp,
+                },
+                {
+                    'type': 'Ready',
+                    'status': 'False',
+                    'lastTransitionTime': timestamp,
+                },
+            ],
+        },
+    }
+    self.server.spec.deployment_timeout = 123
+    with mock.patch.object(
+        kubernetes_commands,
+        'WaitForResource',
+        side_effect=kubectl.RetryableKubectlError('timed out'),
+    ) as mock_wait:
+      result = self.server._MonitorPodStartup('late-pod', unready_metadata)
+
+    self.assertIsNone(result)
+    self.assertTrue(mock_wait.called)
+
+  def testMonitorPodStartupNotFoundReturnsNone(self):
+    """_MonitorPodStartup ignores NotFound when a transient pod disappears."""
+    unready_metadata = {'status': {'conditions': []}}
+    with mock.patch.object(
+        kubernetes_commands,
+        'WaitForResource',
+        side_effect=errors.VmUtil.IssueCommandError(
+            'Error from server (NotFound): pods "late-pod" not found'
+        ),
+    ):
+      result = self.server._MonitorPodStartup('late-pod', unready_metadata)
+
+    self.assertIsNone(result)
+
+  def testMonitorPodStartupPropagatesOtherIssueCommandError(self):
+    """_MonitorPodStartup re-raises non-NotFound kubectl errors."""
+    unready_metadata = {'status': {'conditions': []}}
+    with mock.patch.object(
+        kubernetes_commands,
+        'WaitForResource',
+        side_effect=errors.VmUtil.IssueCommandError(
+            'Error from server (Forbidden): pods "late-pod" is forbidden'
+        ),
+    ):
+      with self.assertRaises(errors.VmUtil.IssueCommandError):
+        self.server._MonitorPodStartup('late-pod', unready_metadata)
 
 
 if __name__ == '__main__':

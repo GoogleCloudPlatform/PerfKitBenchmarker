@@ -301,12 +301,6 @@ def GetVLLMModelLoadTime(
       output_format='name',
       output_formatter=lambda res: res.splitlines(),
   )
-  if len(pods) > 1:
-    init_time_name = 'avg_ai_inference_container_init_time'
-    model_load_time_name = 'avg_ai_inference_storage_model_load_time'
-    application_start_time_name = (
-        'avg_ai_inference_post_model_load_to_start_time'
-    )
   init_times = []
   model_load_times = []
   application_start_times = []
@@ -316,6 +310,15 @@ def GetVLLMModelLoadTime(
     else:
       pod_name = pod
     result_stdout = server.GetStartupLogsFromPod(pod_name)
+    if result_stdout is None:
+      logging.warning(
+          'Skipping startup log collection for pod %s: no monitored startup'
+          ' logs available. This is expected for transient or late-scaled HPA'
+          ' pods that were never monitored or had not finished becoming Ready'
+          ' before scaling down or terminating.',
+          pod_name,
+      )
+      continue
     if _IsUsingTPU(server.spec.catalog_components):
       init_time, model_load_time, application_start_time = (
           _ParseTPUModelLoadTimeMetrics(server, result_stdout, pod_name)
@@ -331,9 +334,19 @@ def GetVLLMModelLoadTime(
     init_times.append(init_time)
     model_load_times.append(model_load_time)
     application_start_times.append(application_start_time)
+  if not init_times:
+    raise ValueError(
+        'No pods had startup logs available to compute model load time.'
+    )
+  if len(init_times) > 1:
+    init_time_name = 'avg_ai_inference_container_init_time'
+    model_load_time_name = 'avg_ai_inference_storage_model_load_time'
+    application_start_time_name = (
+        'avg_ai_inference_post_model_load_to_start_time'
+    )
   metadata = server.GetResourceMetadata()
   metadata.update({
-      'num_pods': len(pods),
+      'num_pods': len(init_times),
   })
   return [
       sample.Sample(
