@@ -174,6 +174,58 @@ class BaseAwsRelationalDb(relational_db.BaseRelationalDb):
     # dependencies which will be created
     self.db_subnet_group_name: str = None  # pyrefly: ignore[bad-assignment]
     self.security_group_id: str = None  # pyrefly: ignore[bad-assignment]
+    self._resolved_engine_version: str | None = None
+
+  def _ShouldResolveEngineVersion(self) -> bool:
+    """Whether to resolve major engine versions via describe-db-engine-versions."""
+    return False
+
+  @property
+  def resolved_engine_version(self) -> str:
+    """Returns the resolved engine version, resolving on first access."""
+    if self._resolved_engine_version is None:
+      self._resolved_engine_version = self._ResolveEngineVersion()
+    return self._resolved_engine_version
+
+  def _ResolveEngineVersion(self) -> str:
+    """Resolves a major engine version (e.g. '8.4') to AWS's default version."""
+    if not self._ShouldResolveEngineVersion():
+      return self.spec.engine_version
+    cmd = util.AWS_PREFIX + [
+        'rds',
+        'describe-db-engine-versions',
+        '--engine=%s' % self.spec.engine,
+        '--engine-version=%s' % self.spec.engine_version,
+        '--default-only',
+        '--region=%s' % self.region,
+    ]
+    stdout, stderr, retcode = vm_util.IssueCommand(cmd, raise_on_failure=False)
+    if retcode == 0 and stdout:
+      try:
+        versions = json.loads(stdout).get('DBEngineVersions', [])
+        if versions and 'EngineVersion' in versions[0]:
+          resolved = versions[0]['EngineVersion']
+          logging.info(
+              'Resolved %s engine version %s to default version %s',
+              self.spec.engine,
+              self.spec.engine_version,
+              resolved,
+          )
+          return resolved
+      except json.JSONDecodeError:
+        logging.warning(
+            'Failed to parse describe-db-engine-versions output: %s', stdout
+        )
+    logging.warning(
+        'Could not resolve default %s engine version for %s '
+        '(retcode=%s, stderr=%s); falling back to %s.',
+        self.spec.engine,
+        self.spec.engine_version,
+        retcode,
+        stderr,
+        self.spec.engine_version,
+    )
+    return self.spec.engine_version
 
   def _IsReady(self, timeout=IS_READY_TIMEOUT, poll_interval=5):
     """Return true if the underlying resource is ready.
@@ -249,6 +301,8 @@ class BaseAwsRelationalDb(relational_db.BaseRelationalDb):
         stdout,
         stderr,
     )
+    # Warm cache before _CreateResource() starts timing Time to Create.
+    _ = self.resolved_engine_version
 
   def _DeleteDependencies(self):
     """Method that will be called once after _DeleteResource() is called.
@@ -539,6 +593,9 @@ class BaseAwsRelationalDb(relational_db.BaseRelationalDb):
       metadata.update({
           'secondary_zone': self.secondary_zone,
       })
+
+    if self._resolved_engine_version and self._ShouldResolveEngineVersion():
+      metadata['resolved_engine_version'] = self._resolved_engine_version
 
     return metadata
 

@@ -67,6 +67,14 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
     if self.spec.load_machine_type is not None:
       self._load_machine_type = self.spec.load_machine_type
     self.serverless_scaling_configuration = {}
+    self._cluster_created = False
+
+  def _ShouldResolveEngineVersion(self) -> bool:
+    # Skip for snapshot restores (which must match the snapshot's version) and
+    # express configuration (which omits --engine-version).
+    return (
+        not self.snapshot_id and not self.spec.aws_aurora_express_configuration
+    )
 
   def _Create(self):
     """Creates the AWS RDS instance.
@@ -85,6 +93,8 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
           'zone count: {} '.format(self.spec.high_availability, len(self.zones))
       )
 
+    engine_version = self.resolved_engine_version
+
     shared_args = [
         '--db-cluster-identifier=%s' % self.cluster_id,
         '--engine=%s' % self.spec.engine,
@@ -99,7 +109,7 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
     if self.snapshot_id:
       cmd.extend([
           '--snapshot-identifier=%s' % self.snapshot_id,
-          '--engine-version=%s' % self.spec.engine_version,
+          '--engine-version=%s' % engine_version,
           '--db-subnet-group-name=%s' % self.db_subnet_group_name,
           '--vpc-security-group-ids=%s' % self.security_group_id,
           '--availability-zones=%s' % self.spec.zones[0],
@@ -111,7 +121,7 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
         cmd.append('--with-express-configuration')
       else:
         cmd.extend([
-            '--engine-version=%s' % self.spec.engine_version,
+            '--engine-version=%s' % engine_version,
             '--master-username=%s' % self.spec.database_username,
             '--master-user-password=%s' % self.spec.database_password,
             '--db-subnet-group-name=%s' % self.db_subnet_group_name,
@@ -122,6 +132,7 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
     cmd.extend(['--tags'] + util.MakeFormattedDefaultTags())
 
     stdout, _, _ = vm_util.IssueCommand(cmd)
+    self._cluster_created = True
     json_output = json.loads(stdout)
     if self.snapshot_id:
       master_username = json_output.get('DBCluster', {}).get('MasterUsername')
@@ -157,7 +168,7 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
               '--db-instance-identifier=%s' % instance_identifier,
               '--db-cluster-identifier=%s' % self.cluster_id,
               '--engine=%s' % self.spec.engine,
-              '--engine-version=%s' % self.spec.engine_version,
+              '--engine-version=%s' % engine_version,
               '--no-auto-minor-version-upgrade',
               '--db-instance-class=%s' % self.spec.db_spec.machine_type,
               '--region=%s' % self.region,
@@ -265,6 +276,12 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
       return True
     return False
 
+  def _Exists(self):
+    """Returns true if the underlying cluster and instances exist."""
+    if not self._ClusterExists():
+      return False
+    return super()._Exists()
+
   def _SetEndpoint(self):
     """Assigns the ports and endpoints from the cluster_id to self.
 
@@ -331,6 +348,12 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
     ]
     vm_util.IssueCommand(cmd, raise_on_failure=False)
     self._WaitForStatus('available')
+
+  def _DeleteResource(self):
+    """Deletes the Aurora resource, including partially created clusters."""
+    if not self.created and self._cluster_created:
+      self.created = True
+    super()._DeleteResource()
 
   def _Delete(self):
     """Deletes the aurora cluster."""

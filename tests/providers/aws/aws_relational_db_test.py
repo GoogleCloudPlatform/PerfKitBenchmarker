@@ -293,6 +293,9 @@ class AwsRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
         'zones': ['us-east-1a', 'us-east-1d'],
         'engine_version': '9.6.2',
         'high_availability': True,
+        'backup_enabled': True,
+        'db_disk_spec': None,
+        'vm_groups': self.VmGroupSpec(),
         'enable_freeze_restore': False,
         'create_on_restore_error': False,
         'delete_on_freeze_error': False,
@@ -329,6 +332,11 @@ class AwsRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
         command_strings,
         [
             (
+                'aws --output json rds describe-db-engine-versions'
+                ' --engine=aurora-postgresql --engine-version=9.6.2'
+                ' --default-only --region=us-east-1'
+            ),
+            (
                 'aws --output json rds create-db-cluster'
                 ' --db-cluster-identifier=pkb-db-cluster-123'
                 ' --engine=aurora-postgresql --region=us-east-1'
@@ -360,6 +368,221 @@ class AwsRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
             ),
         ],
     )
+
+  def testCreateAuroraResolvesDefaultEngineVersion(self):
+    describe_output = json.dumps({
+        'DBEngineVersions': [
+            {'EngineVersion': '8.4.mysql_aurora.8.4.12'},
+        ]
+    })
+    db = self.CreateAuroraDbFromSpec({
+        'engine': sql_engine_utils.AURORA_MYSQL,
+        'engine_version': '8.4',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    db.client_vm.network.subnet.zone = 'us-east-1b'
+    with mock.patch.object(db, '_CreateSubnetInZone'), mock.patch.object(
+        db, '_CreateDbSubnetGroup'
+    ), mock.patch.object(
+        vm_util,
+        'IssueCommand',
+        side_effect=[
+            ('', '', 0),  # authorize-security-group-ingress
+            (describe_output, '', 0),  # describe-db-engine-versions
+            ('{}', '', 0),  # create-db-cluster
+            ('{}', '', 0),  # create-db-instance
+        ],
+    ) as issue_command:
+      db._CreateDependencies()
+      db._Create()
+      self.assertFalse(db.created)
+      command_strings = [
+          ' '.join(call[0][0]) for call in issue_command.call_args_list
+      ]
+      self.assertIn('describe-db-engine-versions', command_strings[1])
+      self.assertIn('--default-only', command_strings[1])
+      # Spec engine_version remains '8.4' for metadata compatibility.
+      self.assertEqual(db.spec.engine_version, '8.4')
+      metadata = db.GetResourceMetadata()
+      self.assertEqual(metadata['engine_version'], '8.4')
+      self.assertEqual(
+          metadata['resolved_engine_version'], '8.4.mysql_aurora.8.4.12'
+      )
+      self.assertIn(
+          '--engine-version=8.4.mysql_aurora.8.4.12', command_strings[2]
+      )
+      self.assertIn(
+          '--engine-version=8.4.mysql_aurora.8.4.12', command_strings[3]
+      )
+
+  def testCreateRdsResolvesDefaultEngineVersion(self):
+    describe_output = json.dumps({
+        'DBEngineVersions': [
+            {'EngineVersion': '8.4.11'},
+        ]
+    })
+    db = self.CreateDbFromSpec({
+        'engine': sql_engine_utils.MYSQL,
+        'engine_version': '8.4',
+    })
+    db.client_vm.network.subnet.zone = 'us-west-2a'
+    with mock.patch.object(db, '_CreateSubnetInZone'), mock.patch.object(
+        db, '_CreateDbSubnetGroup'
+    ), mock.patch.object(
+        vm_util,
+        'IssueCommand',
+        side_effect=[
+            ('', '', 0),  # authorize-security-group-ingress
+            (describe_output, '', 0),  # describe-db-engine-versions
+            ('{}', '', 0),  # create-db-instance
+        ],
+    ) as issue_command:
+      db._CreateDependencies()
+      db._Create()
+      command_strings = [
+          ' '.join(call[0][0]) for call in issue_command.call_args_list
+      ]
+      self.assertIn('describe-db-engine-versions', command_strings[1])
+      self.assertIn('--default-only', command_strings[1])
+      self.assertEqual(db.spec.engine_version, '8.4')
+      metadata = db.GetResourceMetadata()
+      self.assertEqual(metadata['engine_version'], '8.4')
+      self.assertEqual(metadata['resolved_engine_version'], '8.4.11')
+      self.assertIn('--engine-version=8.4.11', command_strings[2])
+
+  def testCreateAuroraFallbackWhenDefaultVersionLookupFails(self):
+    db = self.CreateAuroraDbFromSpec({
+        'engine': sql_engine_utils.AURORA_MYSQL,
+        'engine_version': '8.4.mysql_aurora.8.4.8',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    db.client_vm.network.subnet.zone = 'us-east-1b'
+    with mock.patch.object(db, '_CreateSubnetInZone'), mock.patch.object(
+        db, '_CreateDbSubnetGroup'
+    ), mock.patch.object(
+        vm_util,
+        'IssueCommand',
+        side_effect=[
+            ('', '', 0),  # authorize-security-group-ingress
+            ('', 'InvalidParameterCombination', 255),
+            ('{}', '', 0),
+            ('{}', '', 0),
+        ],
+    ) as issue_command, self.assertLogs(level='WARNING') as log_output:
+      db._CreateDependencies()
+      db._Create()
+      command_strings = [
+          ' '.join(call[0][0]) for call in issue_command.call_args_list
+      ]
+      self.assertIn(
+          '--engine-version=8.4.mysql_aurora.8.4.8', command_strings[2]
+      )
+      self.assertIn(
+          '--engine-version=8.4.mysql_aurora.8.4.8', command_strings[3]
+      )
+      self.assertTrue(
+          any(
+              'InvalidParameterCombination' in msg
+              and 'retcode=255' in msg
+              for msg in log_output.output
+          )
+      )
+
+  def testCreateAuroraSkipsVersionResolutionForSnapshot(self):
+    db = self.CreateAuroraDbFromSpec({
+        'aws_aurora_snapshot_identifier': (
+            'bigann-1b-hnsw-m16-efc64-9681ee6f-9262026'
+        ),
+        'engine_version': '17',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    db.client_vm.network.subnet.zone = 'us-east-1b'
+    with mock.patch.object(db, '_CreateSubnetInZone'), mock.patch.object(
+        db, '_CreateDbSubnetGroup'
+    ), mock.patch.object(
+        vm_util, 'IssueCommand', return_value=('', '', 0)
+    ) as issue_command:
+      db._CreateDependencies()
+      command_strings = [
+          ' '.join(call[0][0]) for call in issue_command.call_args_list
+      ]
+      self.assertLen(command_strings, 1)
+      self.assertNotIn('describe-db-engine-versions', command_strings[0])
+      self.assertNotIn('resolved_engine_version', db.GetResourceMetadata())
+
+  def testDeleteAuroraCleansUpClusterAfterInstanceCreationFails(self):
+    db = self.CreateAuroraDbFromSpec({
+        'engine': sql_engine_utils.AURORA_MYSQL,
+        'engine_version': '8.4',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    with mock.patch.object(
+        vm_util,
+        'IssueCommand',
+        side_effect=[
+            ('', '', 0),  # describe-db-engine-versions
+            ('{}', '', 0),  # create-db-cluster succeeds
+            errors.VmUtil.IssueCommandError('InvalidDBClusterStateFault'),
+        ],
+    ):
+      with self.assertRaises(errors.VmUtil.IssueCommandError):
+        db._Create()
+    self.assertFalse(db.created)
+    with mock.patch.object(
+        db, '_Delete'
+    ) as mock_delete, mock.patch.object(
+        db, '_ClusterExists', return_value=False
+    ):
+      db._DeleteResource()
+      mock_delete.assert_called_once()
+
+  def testDeleteAuroraCleansUpClusterWhenAllInstanceIdsEmpty(self):
+    db = self.CreateAuroraDbFromSpec({
+        'engine': sql_engine_utils.AURORA_MYSQL,
+        'engine_version': '8.4',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    with mock.patch.object(
+        vm_util,
+        'IssueCommand',
+        side_effect=[
+            ('', '', 0),  # describe-db-engine-versions
+            ('not-json', '', 0),  # create-db-cluster returns bad JSON
+        ],
+    ):
+      with self.assertRaises(json.JSONDecodeError):
+        db._Create()
+    self.assertFalse(db.created)
+    self.assertEmpty(db.all_instance_ids)
+    with mock.patch.object(
+        db, '_Delete'
+    ) as mock_delete, mock.patch.object(
+        db, '_ClusterExists', return_value=False
+    ):
+      db._DeleteResource()
+      mock_delete.assert_called_once()
+
+  def testAuroraExistsChecksClusterAndInstances(self):
+    db = self.CreateAuroraDbFromSpec({
+        'engine': sql_engine_utils.AURORA_MYSQL,
+        'engine_version': '8.4',
+        'zones': ['us-east-1a'],
+        'high_availability': False,
+    })
+    with mock.patch.object(db, '_ClusterExists', return_value=False):
+      self.assertFalse(db._Exists())
+    with mock.patch.object(db, '_ClusterExists', return_value=True):
+      self.assertTrue(db._Exists())
+      db.all_instance_ids.append('pkb-db-instance-123')
+      with mock.patch.object(db, '_InstanceExists', return_value=False):
+        self.assertFalse(db._Exists())
+      with mock.patch.object(db, '_InstanceExists', return_value=True):
+        self.assertTrue(db._Exists())
 
   def testCreateAuroraFromSnapshot(self):
     fake_output = json.dumps({

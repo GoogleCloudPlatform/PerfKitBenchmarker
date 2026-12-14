@@ -104,6 +104,9 @@ class AwsRDSRelationalDb(aws_relational_db.BaseAwsRelationalDb):
           self.spec.db_spec.machine_type
       )
 
+  def _ShouldResolveEngineVersion(self) -> bool:
+    return True
+
   def _Create(self):
     """Creates the AWS RDS instance.
 
@@ -135,7 +138,7 @@ class AwsRDSRelationalDb(aws_relational_db.BaseAwsRelationalDb):
             '--db-instance-class=%s' % self.spec.db_spec.machine_type,
             '--no-auto-minor-version-upgrade',
             '--region=%s' % self.region,
-            '--engine-version=%s' % self.spec.engine_version,
+            '--engine-version=%s' % self.resolved_engine_version,
             '--db-subnet-group-name=%s' % self.db_subnet_group_name,
             '--vpc-security-group-ids=%s' % self.security_group_id,
             '--backup-retention-period=%s' % int(self.spec.backup_enabled),
