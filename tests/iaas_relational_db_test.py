@@ -343,6 +343,72 @@ class RelationalDbUnmanagedTestCase(pkb_common_test_case.PkbCommonTestCase):
         'sqlcmd -C -S localhost -U root -P perfkitbenchmarker -Q "Select 1"',
     )
 
+  def testMakeSqlserverCommandNonDefaultPortAndFailOnError(self):
+    FLAGS['use_managed_db'].parse(False)
+    sqlserver_ha_spec = relational_db_spec.RelationalDbSpec(
+        _COMPONENT,
+        flag_values=FLAGS,
+        high_availability=True,
+        **self.min_sqlserver_spec,
+    )
+    db = FakeSQLServerRelationalDb(sqlserver_ha_spec)
+    db.SetVms({
+        'default': [CreateTestLinuxVm()],
+        'servers_replicas': [CreateTestLinuxVm()],
+        'controller': [CreateTestLinuxVm()],
+    })
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = 'fcidnn.perf123456.local'
+    db.port = 1533
+
+    self.assertEqual(
+        db.client_vm_query_tools.MakeSqlCommand('Select 1'),
+        'sqlcmd -C -S "fcidnn.perf123456.local,1533" -U root '
+        '-P perfkitbenchmarker -M -Q "Select 1"',
+    )
+    self.assertEqual(
+        db.client_vm_query_tools.MakeSqlCommand('Select 1', fail_on_error=True),
+        'sqlcmd -C -S "fcidnn.perf123456.local,1533" -U root '
+        '-P perfkitbenchmarker -M -b -Q "Select 1"',
+    )
+    with mock.patch.object(db.client_vm, 'RemoteCommand') as remote_command:
+      db.client_vm_query_tools.IssueSqlCommand('Select 1', fail_on_error=True)
+    remote_command.assert_called_once_with(
+        'sqlcmd -C -S "fcidnn.perf123456.local,1533" -U root '
+        '-P perfkitbenchmarker -M -b -Q "Select 1"',
+        timeout=None,
+        ignore_failure=False,
+    )
+    with mock.patch.object(db.client_vm, 'RemoteCommand') as remote_command:
+      db.client_vm_query_tools.RunSqlScript('script.sql')
+    remote_command.assert_called_once_with(
+        '/opt/mssql-tools/bin/sqlcmd -C -S "fcidnn.perf123456.local,1533" '
+        '-U root -P perfkitbenchmarker -M  -i script.sql'
+    )
+
+  def testMakeSqlserverCommandEndpointAlreadyContainsPort(self):
+    FLAGS['use_managed_db'].parse(False)
+    db = FakeSQLServerRelationalDb(self.sqlserver_spec)
+    db.SetVms({'default': [CreateTestLinuxVm()]})
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = '1.1.1.1,1533'
+    db.port = 1533
+    self.assertEqual(
+        db.client_vm_query_tools.MakeSqlCommand('Select 1'),
+        'sqlcmd -C -S "1.1.1.1,1533" -U root -P perfkitbenchmarker '
+        '-Q "Select 1"',
+    )
+
+  def testIssueSqlCommandFailOnErrorUnsupportedForNonSqlServer(self):
+    FLAGS['use_managed_db'].parse(False)
+    db = FakeMysqlRelationalDb(self.mysql_spec)
+    db.SetVms({'default': [CreateTestLinuxVm()]})
+    db.server_vm = CreateTestLinuxVm()
+    db.endpoint = '1.1.1.1'
+    db.port = db.GetDefaultPort()
+    with self.assertRaises(NotImplementedError):
+      db.client_vm_query_tools.IssueSqlCommand('Select 1', fail_on_error=True)
+
   def testMySQLServerBufferRatio(self):
     innodb_buffer_pool_ratio = 0.8
     FLAGS['use_managed_db'].parse(False)
@@ -512,6 +578,47 @@ class RelationalDbUnmanagedTestCase(pkb_common_test_case.PkbCommonTestCase):
           mock.call('Get-ClusterGroup | Start-ClusterGroup'),
       ]
       self.assertCountEqual(db.server_vm.RemoteCommand.call_args_list, command)
+
+  def testConfigureSqlServerHaAoagGrantsCreateAnyDatabaseOnBothNodes(self):
+    FLAGS['use_managed_db'].parse(False)
+    sqlserver_ha_spec = relational_db_spec.RelationalDbSpec(
+        _COMPONENT,
+        flag_values=FLAGS,
+        high_availability=True,
+        high_availability_type='AOAG',
+        **self.min_sqlserver_spec,
+    )
+    db = FakeSQLServerRelationalDb(sqlserver_ha_spec)
+    server_vm = mock.MagicMock()
+    server_vm.name = 'pkb-server'
+    replica_vm = mock.MagicMock()
+    replica_vm.name = 'pkb-replica'
+    replica_vm.hostname = 'pkb-replica'
+    controller_vm = mock.MagicMock()
+    controller_vm.internal_ip = '10.0.0.10'
+    db.SetVms({
+        'default': [mock.MagicMock()],
+        'servers': [server_vm],
+        'servers_replicas': [replica_vm],
+        'controller': [controller_vm],
+    })
+
+    with mock.patch.object(db, 'PushAndRunPowershellScript'):
+      db.ConfigureSQLServerHaAoag()
+
+    grant_stmt = (
+        'ALTER AVAILABILITY GROUP [pkb-aoag] GRANT CREATE ANY DATABASE;'
+    )
+    server_cmds = [c.args[0] for c in server_vm.RemoteCommand.call_args_list]
+    replica_cmds = [c.args[0] for c in replica_vm.RemoteCommand.call_args_list]
+    self.assertTrue(
+        any(grant_stmt in cmd for cmd in server_cmds),
+        f'Expected {grant_stmt!r} on server_vm, got: {server_cmds}',
+    )
+    self.assertTrue(
+        any(grant_stmt in cmd for cmd in replica_cmds),
+        f'Expected {grant_stmt!r} on replica_vm, got: {replica_cmds}',
+    )
 
 if __name__ == '__main__':
   unittest.main()

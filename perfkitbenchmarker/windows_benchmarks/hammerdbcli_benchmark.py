@@ -22,11 +22,15 @@ import datetime
 import logging
 import threading
 import time
+from typing import Any
+
 from absl import flags
 from perfkitbenchmarker import configs
 from perfkitbenchmarker import errors
+from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import sample
 from perfkitbenchmarker import sql_engine_utils
+from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.linux_benchmarks import hammerdbcli_benchmark as linux_hammerdb_benchmark
 from perfkitbenchmarker.linux_packages import hammerdb as linux_hammerdb
 from perfkitbenchmarker.windows_packages import hammerdb
@@ -153,6 +157,213 @@ def CheckPrerequisites(benchmark_config):
     )
 
 
+_AOAG_SEEDING_TIMEOUT_SEC = 120
+_AOAG_SEEDING_POLL_INTERVAL_SEC = 5
+_AOAG_REPLICA_STATE_PREFIX = 'AOAG_REPLICA_STATE|'
+_AOAG_SEEDING_STATE_PREFIX = 'AOAG_SEEDING_STATE|'
+
+
+def _IsSqlServerAoag(db: relational_db.BaseRelationalDb) -> bool:
+  """Returns True if the database is configured with SQL Server AOAG."""
+  return bool(
+      db.spec.high_availability and db.spec.high_availability_type == 'AOAG'
+  )
+
+
+def _GetAoagVms(db: Any) -> list[Any]:
+  """Returns the server and replica VMs for an AOAG database."""
+  assert db.replica_vms, 'AOAG deployment requires at least one replica VM.'
+  return [db.server_vm, *db.replica_vms]
+
+
+def _DropDatabase(db: Any, db_name: str) -> None:
+  """Drops an existing HammerDB database, handling AOAG cleanup if needed."""
+  if _IsSqlServerAoag(db):
+    aoag_name = sql_engine_utils.SQLSERVER_AOAG_NAME
+    # Remove from the availability group in a separate batch before dropping
+    # so SQL Server clears AG metadata before ALTER/DROP DATABASE runs.
+    remove_from_aoag_sql = (
+        'IF EXISTS ('
+        'SELECT 1 FROM sys.availability_databases_cluster adc '
+        'JOIN sys.availability_groups ag ON adc.group_id = ag.group_id '
+        f"WHERE ag.name = N'{aoag_name}' AND adc.database_name = N'{db_name}'"
+        ') '
+        f'BEGIN ALTER AVAILABILITY GROUP [{aoag_name}] '
+        f'REMOVE DATABASE [{db_name}]; END;'
+    )
+    db.client_vm_query_tools.IssueSqlCommand(
+        remove_from_aoag_sql, timeout=60 * 20, fail_on_error=True
+    )
+    drop_primary_sql = (
+        f"IF EXISTS (SELECT name FROM sys.databases WHERE name = N'{db_name}') "
+        'BEGIN '
+        f"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'{db_name}' "
+        "AND state_desc = N'ONLINE') "
+        f'BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER '
+        'WITH ROLLBACK IMMEDIATE; END; '
+        f'DROP DATABASE [{db_name}]; '
+        'END;'
+    )
+    db.client_vm_query_tools.IssueSqlCommand(
+        drop_primary_sql, timeout=60 * 20, fail_on_error=True
+    )
+    # Removing a database from an AG leaves it in RESTORING state on the
+    # secondary replica, which blocks automatic seeding on retry. Clean up any
+    # leftover database on all AG nodes (primary is a no-op).
+    replica_drop_sql = (
+        f"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'{db_name}' "
+        'AND replica_id IS NOT NULL) '
+        f'BEGIN ALTER DATABASE [{db_name}] SET HADR OFF; END;\n'
+        'GO\n'
+        f"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'{db_name}') "
+        'BEGIN '
+        f"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = N'{db_name}' "
+        "AND state_desc = N'ONLINE') "
+        f'BEGIN ALTER DATABASE [{db_name}] SET SINGLE_USER '
+        'WITH ROLLBACK IMMEDIATE; END; '
+        f'DROP DATABASE [{db_name}]; '
+        'END;'
+    )
+    for aoag_vm in _GetAoagVms(db):
+      aoag_vm.RemoteCommand(
+          f'sqlcmd -C -b -Q "{replica_drop_sql}"', timeout=60 * 20
+      )
+    return
+
+  drop_sql = (
+      f"IF EXISTS (SELECT name from sys.databases WHERE (name = N'{db_name}'))"
+      '\n          BEGIN\n'
+      f'              ALTER DATABASE [{db_name}] SET SINGLE_USER'
+      ' WITH ROLLBACK IMMEDIATE;\n'
+      f'              DROP DATABASE [{db_name}];\n'
+      '          END;'
+  )
+  db.client_vm_query_tools.IssueSqlCommand(drop_sql, timeout=60 * 20)
+
+
+def _ParseAoagReplicaStates(stdout: str) -> list[tuple[str, str, str]]:
+  """Parses AOAG_REPLICA_STATE|server|sync_state|sync_health rows."""
+  states = []
+  for raw_line in stdout.splitlines():
+    line = raw_line.strip()
+    if not line.startswith(_AOAG_REPLICA_STATE_PREFIX):
+      continue
+    parts = line.split('|')
+    if len(parts) == 4:
+      states.append((parts[1].strip(), parts[2].strip(), parts[3].strip()))
+  return states
+
+
+def _WaitForAoagDatabaseSynchronized(
+    db: Any,
+    db_name: str,
+    timeout_sec: int = _AOAG_SEEDING_TIMEOUT_SEC,
+    poll_interval_sec: int = _AOAG_SEEDING_POLL_INTERVAL_SEC,
+) -> None:
+  """Waits until an AOAG database is joined and SYNCHRONIZED on all replicas."""
+  aoag_name = sql_engine_utils.SQLSERVER_AOAG_NAME
+  expected_replicas = max(len(_GetAoagVms(db)), 2)
+  status_sql = (
+      'SET NOCOUNT ON; '
+      "SELECT '" + _AOAG_REPLICA_STATE_PREFIX + "' + "
+      "ISNULL(ar.replica_server_name, N'UNKNOWN') + '|' + "
+      "ISNULL(drs.synchronization_state_desc, N'NOT_JOINED') + '|' + "
+      "ISNULL(drs.synchronization_health_desc, N'UNKNOWN') "
+      'FROM sys.availability_replicas ar '
+      'JOIN sys.availability_groups ag ON ar.group_id = ag.group_id '
+      'LEFT JOIN sys.availability_databases_cluster adc '
+      'ON adc.group_id = ag.group_id '
+      f"AND adc.database_name = N'{db_name}' "
+      'LEFT JOIN sys.dm_hadr_database_replica_states drs '
+      'ON drs.group_id = ag.group_id '
+      'AND drs.replica_id = ar.replica_id '
+      'AND drs.group_database_id = adc.group_database_id '
+      f"WHERE ag.name = N'{aoag_name}';"
+  )
+  last_states: list[tuple[str, str, str]] = []
+
+  @vm_util.Retry(
+      poll_interval=poll_interval_sec,
+      max_retries=-1,
+      timeout=timeout_sec,
+      fuzz=0,
+      retryable_exceptions=(errors.Resource.RetryableGetError,),
+  )
+  def _PollReplicaStates() -> None:
+    nonlocal last_states
+    stdout, _ = db.client_vm_query_tools.IssueSqlCommand(
+        status_sql, timeout=60 * 5, fail_on_error=True
+    )
+    last_states = _ParseAoagReplicaStates(stdout)
+    if len(last_states) >= expected_replicas and all(
+        sync_state == 'SYNCHRONIZED' for _, sync_state, _ in last_states
+    ):
+      logging.info(
+          'AOAG database [%s] synchronized across replicas: %s',
+          db_name,
+          last_states,
+      )
+      return
+    raise errors.Resource.RetryableGetError(
+        f'AOAG database [{db_name}] not yet synchronized: {last_states}'
+    )
+
+  try:
+    _PollReplicaStates()
+    return
+  except vm_util.TimeoutExceededRetryError:
+    pass
+
+  seeding_sql = (
+      'SET NOCOUNT ON; '
+      'SELECT TOP 5 '
+      "'" + _AOAG_SEEDING_STATE_PREFIX + "' + "
+      "ISNULL(s.current_state, N'UNKNOWN') + '|' + "
+      "ISNULL(s.failure_state_desc, N'') "
+      'FROM sys.dm_hadr_automatic_seeding s '
+      'JOIN sys.availability_groups ag ON s.ag_id = ag.group_id '
+      'JOIN sys.availability_databases_cluster adc '
+      'ON s.ag_id = adc.group_id AND s.ag_db_id = adc.group_database_id '
+      f"WHERE ag.name = N'{aoag_name}' AND adc.database_name = N'{db_name}' "
+      'ORDER BY s.start_time DESC;'
+  )
+  seeding_stdout, _ = db.client_vm_query_tools.IssueSqlCommand(
+      seeding_sql, timeout=60 * 5, ignore_failure=True
+  )
+  seeding_states = [
+      line.strip()
+      for line in (seeding_stdout or '').splitlines()
+      if line.strip().startswith(_AOAG_SEEDING_STATE_PREFIX)
+  ]
+  raise errors.Benchmarks.PrepareException(
+      f'AOAG database [{db_name}] in [{aoag_name}] did not reach '
+      f'SYNCHRONIZED across at least {expected_replicas} replicas within '
+      f'{timeout_sec}s. Replica states: {last_states}. '
+      f'Automatic seeding states: {seeding_states}'
+  )
+
+
+def _CreateAoagDatabase(db: Any, db_name: str) -> None:
+  """Creates a HammerDB database on AOAG and verifies replica seeding."""
+  aoag_name = sql_engine_utils.SQLSERVER_AOAG_NAME
+  # Ensure every AG node grants CREATE ANY DATABASE so automatic seeding
+  # succeeds regardless of which replica is currently primary after a failover.
+  grant_sql = (
+      f'ALTER AVAILABILITY GROUP [{aoag_name}] GRANT CREATE ANY DATABASE;'
+  )
+  for aoag_vm in _GetAoagVms(db):
+    aoag_vm.RemoteCommand(f'sqlcmd -C -b -Q "{grant_sql}"', timeout=60 * 5)
+
+  db.client_vm_query_tools.IssueSqlCommand(
+      """CREATE DATABASE [{0}];
+              BACKUP DATABASE [{0}] TO DISK = 'F:\\Backup\\{0}.bak' WITH INIT;
+              ALTER AVAILABILITY GROUP [{1}] ADD DATABASE [{0}];
+              """.format(db_name, aoag_name),
+      fail_on_error=True,
+  )
+  _WaitForAoagDatabaseSynchronized(db, db_name)
+
+
 def Prepare(benchmark_spec):
   """Prepare the benchmark by installing dependencies.
 
@@ -176,12 +387,7 @@ def Prepare(benchmark_spec):
       db_name = linux_hammerdb.MAP_SCRIPT_TO_DATABASE_NAME[
           linux_hammerdb.HAMMERDB_SCRIPT.value
       ]
-      drop_sql = f"""IF EXISTS (SELECT name from sys.databases WHERE (name = N'{db_name}'))
-          BEGIN
-              ALTER DATABASE [{db_name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
-              DROP DATABASE [{db_name}];
-          END;"""
-      db.client_vm_query_tools.IssueSqlCommand(drop_sql, timeout=60 * 20)
+      _DropDatabase(db, db_name)
       if db.engine_type == sql_engine_utils.SQLSERVER and (
           '2025' in (db.spec.engine_version or '')
           or (
@@ -204,15 +410,8 @@ def Prepare(benchmark_spec):
 
       is_azure = FLAGS.cloud == 'Azure' and FLAGS.use_managed_db
       if not use_db_backup:
-        if (
-            benchmark_spec.relational_db.spec.high_availability
-            and benchmark_spec.relational_db.spec.high_availability_type
-            == 'AOAG'
-        ):
-          db.client_vm_query_tools.IssueSqlCommand("""CREATE DATABASE [{0}];
-              BACKUP DATABASE [{0}] TO DISK = 'F:\\Backup\\{0}.bak';
-              ALTER AVAILABILITY GROUP [{1}] ADD DATABASE [{0}];
-              """.format(db_name, sql_engine_utils.SQLSERVER_AOAG_NAME))
+        if _IsSqlServerAoag(db):
+          _CreateAoagDatabase(db, db_name)
         elif is_azure and (
             hammerdb.HAMMERDB_SCRIPT.value in ('tpc_c', 'tpc_h')
         ):
@@ -250,7 +449,14 @@ def Prepare(benchmark_spec):
       if tries >= max_retries - 1:
         raise e
       else:
-        logging.info('Wait 60 seconds before retrying prepare step.')
+        logging.warning(
+            'Prepare attempt %d/%d failed: %s. '
+            'Wait 60 seconds before retrying prepare step.',
+            tries + 1,
+            max_retries,
+            e,
+            exc_info=True,
+        )
         time.sleep(60)
 
 

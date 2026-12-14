@@ -84,6 +84,7 @@ DEFAULT_COMMAND = 'default'
 
 SQLSERVER_AOAG_NAME = 'pkb-aoag'
 SQLSERVER_AOAG_DB_NAME = 'pkb-aoag-db'
+_DEFAULT_SQLSERVER_PORT = 1433
 
 _PGADAPTER_MAX_SESSIONS = 5000
 _PGADAPTER_CONNECT_WAIT_SEC = 60
@@ -204,6 +205,7 @@ class ISQLQueryTools(metaclass=abc.ABCMeta):
       timeout: int | None = None,
       ignore_failure: bool = False,
       suppress_stdout: bool = False,
+      fail_on_error: bool = False,
   ):
     """Issue Sql Command."""
 
@@ -220,10 +222,11 @@ class ISQLQueryTools(metaclass=abc.ABCMeta):
     elif isinstance(command, str):
       command_string = command
 
-    command_string = self.MakeSqlCommand(
+    command_string = self._MakeSqlCommand(
         command_string,
         database_name=database_name,
         session_variables=session_variables,
+        fail_on_error=fail_on_error,
     )
 
     if superuser:
@@ -263,6 +266,24 @@ class ISQLQueryTools(metaclass=abc.ABCMeta):
   ):
     """Make a sql command."""
     pass
+
+  def _MakeSqlCommand(
+      self,
+      command: str,
+      database_name: str = '',
+      session_variables: list[str] | str = '',
+      fail_on_error: bool = False,
+  ) -> str:
+    """Builds a SQL command, optionally failing on SQL errors."""
+    if fail_on_error:
+      raise NotImplementedError(
+          f'fail_on_error is not supported for {self.ENGINE_TYPE}'
+      )
+    return self.MakeSqlCommand(
+        command,
+        database_name=database_name,
+        session_variables=session_variables,
+    )
 
   def GetExplainPrefix(self) -> str:
     """Returns the prefix for explain query."""
@@ -537,11 +558,36 @@ class SqlServerCliQueryTools(ISQLQueryTools):
     """Installs packages required for making queries."""
     self.vm.Install('mssql_tools')
 
+  def _FormatServerEndpoint(self) -> str:
+    """Formats the -S endpoint, quoting host,port for PowerShell."""
+    server = self.connection_properties.endpoint
+    port = self.connection_properties.port
+    if port and int(port) != _DEFAULT_SQLSERVER_PORT and ',' not in server:
+      server = f'{server},{port}'
+    if ',' in server and not (server.startswith('"') and server.endswith('"')):
+      server = f'"{server}"'
+    return server
+
+  def _MakeSqlCommand(
+      self,
+      command: str,
+      database_name: str = '',
+      session_variables: list[str] | str = '',
+      fail_on_error: bool = False,
+  ) -> str:
+    return self.MakeSqlCommand(
+        command,
+        database_name=database_name,
+        session_variables=session_variables,
+        fail_on_error=fail_on_error,
+    )
+
   def MakeSqlCommand(
       self,
       command: str,
       database_name: str = '',
       session_variables: list[str] | str = '',
+      fail_on_error: bool = False,
   ):
     """See base class."""
     if session_variables:
@@ -549,12 +595,14 @@ class SqlServerCliQueryTools(ISQLQueryTools):
           'Session variables is currently not supported in mysql'
       )
     sqlserver_command = 'sqlcmd -C -S %s -U %s -P %s ' % (
-        self.connection_properties.endpoint,
+        self._FormatServerEndpoint(),
         self.connection_properties.database_username,
         self.connection_properties.database_password,
     )
     if self.connection_properties.high_availability:
       sqlserver_command += '-M '
+    if fail_on_error:
+      sqlserver_command += '-b '
     if database_name:
       sqlserver_command += '-d %s ' % database_name
 
@@ -579,7 +627,7 @@ class SqlServerCliQueryTools(ISQLQueryTools):
        A tuple of stdout and stderr from running the command.
     """
     sqlserver_command = '/opt/mssql-tools/bin/sqlcmd -C -S %s -U %s -P %s ' % (
-        self.connection_properties.endpoint,
+        self._FormatServerEndpoint(),
         self.connection_properties.database_username,
         self.connection_properties.database_password,
     )
