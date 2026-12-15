@@ -439,15 +439,25 @@ class GceBootDisk(boot_disk.BootDisk):
 class GceLocalDisk(disk.BaseDisk):
   """Object representing a GCE Local Disk."""
 
-  def __init__(self, disk_spec, name):
+  def __init__(
+      self,
+      disk_spec,
+      name,
+      device_path: str | None = None,
+      interface: str | None = None,
+      media: str | None = None,
+  ):
     super().__init__(disk_spec)
-    self.interface = disk_spec.interface
-    self.metadata['interface'] = disk_spec.interface
+    self.interface = interface or disk_spec.interface
+    self.metadata['interface'] = self.interface
     self.metadata.update(DISK_METADATA[disk_spec.disk_type])
+    if media:
+      self.metadata[disk.MEDIA] = media
     self.name = name
+    self._device_path = device_path
 
   def GetDevicePath(self) -> str:
-    return f'/dev/disk/by-id/google-{self.name}'
+    return self._device_path or f'/dev/disk/by-id/google-{self.name}'
 
   def IsNvme(self):
     return self.interface == NVME

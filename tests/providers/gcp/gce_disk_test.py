@@ -710,6 +710,141 @@ class GCENFSDiskTest(GCEDiskTest):
           self.linux_vm.scratch_disks[0].GetDevicePath(), '/scratch'
       )
 
+  def testLocalHddDevicePathDiscovery(self):
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=disk.LOCAL,
+        num_striped_disks=2,
+        mount_point=None,
+    )
+    vm = mock.MagicMock()
+    vm.machine_type = 'test-lhdd-metal'
+    vm.max_local_disks = 2
+    vm.local_disk_counter = 0
+    lsblk_output = json.dumps({
+        'blockdevices': [
+            {
+                'name': 'sda',
+                'type': 'disk',
+                'mountpoint': None,
+                'children': [{
+                    'name': 'sda1',
+                    'mountpoint': None,
+                    'children': [{'name': 'vg-root', 'mountpoint': '/'}],
+                }],
+            },
+            {
+                'name': 'sdb',
+                'type': 'disk',
+                'mountpoint': None,
+                'children': None,
+            },
+            {'name': 'sdc', 'type': 'disk', 'mountpoint': None},
+            {'name': 'loop0', 'type': 'loop', 'mountpoint': '/snap/core'},
+        ]
+    })
+    vm.RemoteCommand.return_value = (lsblk_output, '')
+
+    strategy = gce_disk_strategies.SetUpGceLocalDiskStrategy(vm, spec)
+    with mock.patch.object(
+        gce_disk_strategies.GCEPrepareScratchDiskStrategy, 'PrepareScratchDisk'
+    ) as mock_prepare:
+      strategy.SetUpDisk()
+
+    striped_disk = mock_prepare.call_args[0][1]
+    self.assertEqual(
+        [d.GetDevicePath() for d in striped_disk.disks],
+        ['/dev/sdb', '/dev/sdc'],
+    )
+    for d in striped_disk.disks:
+      self.assertFalse(d.IsNvme())
+      self.assertEqual(d.interface, gce_disk.SCSI)
+      self.assertEqual(d.metadata[disk.MEDIA], disk.HDD)
+
+  def testLocalHddDevicePathDiscoveryNvmeBoot(self):
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=disk.LOCAL,
+        num_striped_disks=2,
+        mount_point=None,
+    )
+    vm = mock.MagicMock()
+    vm.machine_type = 'test-lhdd-metal'
+    vm.max_local_disks = 2
+    vm.local_disk_counter = 0
+    lsblk_output = json.dumps({
+        'blockdevices': [
+            {
+                'name': 'nvme0n1',
+                'type': 'disk',
+                'mountpoint': None,
+                'children': [{'name': 'nvme0n1p1', 'mountpoint': '/'}],
+            },
+            {'name': 'sda', 'type': 'disk', 'mountpoint': None},
+            {'name': 'sdb', 'type': 'disk', 'mountpoint': None},
+        ]
+    })
+    vm.RemoteCommand.return_value = (lsblk_output, '')
+
+    strategy = gce_disk_strategies.SetUpGceLocalDiskStrategy(vm, spec)
+    with mock.patch.object(
+        gce_disk_strategies.GCEPrepareScratchDiskStrategy, 'PrepareScratchDisk'
+    ) as mock_prepare:
+      strategy.SetUpDisk()
+
+    striped_disk = mock_prepare.call_args[0][1]
+    self.assertEqual(
+        [d.GetDevicePath() for d in striped_disk.disks],
+        ['/dev/sda', '/dev/sdb'],
+    )
+
+  def testLocalHddDevicePathDiscoveryInsufficientDisks(self):
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=disk.LOCAL,
+        num_striped_disks=2,
+        mount_point=None,
+    )
+    vm = mock.MagicMock()
+    vm.machine_type = 'test-lhdd-metal'
+    vm.max_local_disks = 2
+    vm.local_disk_counter = 0
+    vm.RemoteCommand.return_value = (
+        json.dumps({'blockdevices': [{'name': 'sda', 'type': 'disk'}]}),
+        '',
+    )
+
+    strategy = gce_disk_strategies.SetUpGceLocalDiskStrategy(vm, spec)
+    with self.assertRaisesRegex(errors.Error, 'Not enough local HDD disks'):
+      strategy.SetUpDisk()
+
+  def testLocalHddDevicePathDiscoverySkippedOnWindows(self):
+    spec = gce_disk.GceDiskSpec(
+        _COMPONENT,
+        disk_type=disk.LOCAL,
+        num_striped_disks=1,
+        mount_point=None,
+    )
+    vm = mock.MagicMock()
+    vm.machine_type = 'test-lhdd-metal'
+    vm.OS_TYPE = os_types.WINDOWS2022_DESKTOP
+    vm.ssd_interface = gce_disk.SCSI
+    vm.max_local_disks = 1
+    vm.local_disk_counter = 0
+
+    strategy = gce_disk_strategies.SetUpGceLocalDiskStrategy(vm, spec)
+    with mock.patch.object(
+        gce_disk_strategies.GCEPrepareScratchDiskStrategy, 'PrepareScratchDisk'
+    ) as mock_prepare:
+      strategy.SetUpDisk()
+
+    vm.RemoteCommand.assert_not_called()
+    created_disk = mock_prepare.call_args[0][1]
+    self.assertEqual(
+        created_disk.GetDevicePath(), '/dev/disk/by-id/google-local-ssd-0'
+    )
+    self.assertEqual(created_disk.metadata[disk.MEDIA], disk.SSD)
+
 
 if __name__ == '__main__':
   unittest.main()

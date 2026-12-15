@@ -16,6 +16,7 @@
 This module abstract out the disk algorithm for formatting and creating
 scratch disks.
 """
+import json
 import logging
 import threading
 import time
@@ -227,9 +228,47 @@ class SetUpGCEResourceDiskStrategy(disk_strategies.SetUpDiskStrategy):
 class SetUpGceLocalDiskStrategy(SetUpGCEResourceDiskStrategy):
   """Strategies to set up local disks."""
 
+  def __init__(self, vm, disk_spec):
+    super().__init__(vm, disk_spec)
+    self._local_hdd_paths: list[str] | None = None
+
+  @classmethod
+  def _HasMountpoint(cls, device: dict[str, Any]) -> bool:
+    """Returns True if device or any child partition/volume is mounted.
+
+    Local HDDs have no google-local-* symlinks and appear as /dev/sd* alongside
+    the boot disk, whose mountpoint is on a child partition or sub-volume rather
+    than the disk itself.
+    """
+    if device.get('mountpoint'):
+      return True
+    return any(
+        cls._HasMountpoint(child) for child in (device.get('children') or [])
+    )
+
+  def _GetLocalHddDevicePaths(self) -> list[str]:
+    """Discovers unmounted /dev/sd* block devices on local HDD VMs."""
+    stdout, _ = self.vm.RemoteCommand('lsblk -J -o NAME,TYPE,MOUNTPOINT')
+    devices = json.loads(stdout).get('blockdevices', [])
+    return [
+        f"/dev/{dev['name']}"
+        for dev in devices
+        if dev.get('type') == 'disk'
+        and dev['name'].startswith('sd')
+        and not self._HasMountpoint(dev)
+    ]
+
   def SetUpDisk(self):
     # disk spec is not used here.
     self.SetupGCELocalDisks()
+    if (
+        self.vm.machine_type
+        and '-lhdd-' in self.vm.machine_type
+        and self.vm.OS_TYPE not in os_types.WINDOWS_OS_TYPES
+    ):
+      self._local_hdd_paths = self._GetLocalHddDevicePaths()
+    else:
+      self._local_hdd_paths = None
     disks = []
     for _ in range(self.disk_spec.num_striped_disks):
       data_disk = self._CreateLocalDisk()
@@ -255,7 +294,17 @@ class SetUpGceLocalDiskStrategy(SetUpGCEResourceDiskStrategy):
     self.vm.SetupLocalDisks()
 
   def _CreateLocalDisk(self):
-    if self.vm.ssd_interface == gce_disk.SCSI:
+    device_path = None
+    interface = None
+    media = None
+    if self._local_hdd_paths is not None:
+      if self.vm.local_disk_counter >= len(self._local_hdd_paths):
+        raise errors.Error('Not enough local HDD disks.')
+      device_path = self._local_hdd_paths[self.vm.local_disk_counter]
+      name = f'local-hdd-{self.vm.local_disk_counter}'
+      interface = gce_disk.SCSI
+      media = disk.HDD
+    elif self.vm.ssd_interface == gce_disk.SCSI:
       name = 'local-ssd-%d' % self.vm.local_disk_counter
     elif self.vm.ssd_interface == gce_disk.NVME:
       name = f'local-nvme-ssd-{self.vm.local_disk_counter}'
@@ -264,7 +313,13 @@ class SetUpGceLocalDiskStrategy(SetUpGCEResourceDiskStrategy):
     self.vm.local_disk_counter += 1
     if self.vm.local_disk_counter > self.vm.max_local_disks:
       raise errors.Error('Not enough local disks.')
-    return gce_disk.GceLocalDisk(self.disk_spec, name)
+    return gce_disk.GceLocalDisk(
+        self.disk_spec,
+        name,
+        device_path=device_path,
+        interface=interface,
+        media=media,
+    )
 
 
 class SetUpPartitionedGceLocalDiskStrategy(SetUpGCEResourceDiskStrategy):
