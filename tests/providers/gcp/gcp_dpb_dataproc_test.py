@@ -17,10 +17,12 @@ import unittest
 from unittest import mock
 
 from absl import flags
+from absl.testing import flagsaver
 from absl.testing import parameterized
 from perfkitbenchmarker import dpb_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.providers.gcp import flags as gcp_flags
 from perfkitbenchmarker.providers.gcp import gcp_dpb_dataproc
 from perfkitbenchmarker.providers.gcp import gcs
 from tests import pkb_common_test_case
@@ -159,6 +161,34 @@ class GcpDpbDataprocTestCase(pkb_common_test_case.PkbCommonTestCase):
     self.assertIn('--project fake-project ', command_string)
     self.assertIn('--region us-central1', command_string)
     self.assertIn('--zone us-central1-a', command_string)
+    self.assertIn('--engine default', command_string)
+    self.assertNotIn('--tier', command_string)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='DefaultEngine',
+          dataproc_engine='default',
+          expected_engine_flag='--engine default',
+      ),
+      dict(
+          testcase_name='LightningEngine',
+          dataproc_engine='lightningEngine',
+          expected_engine_flag='--engine lightning',
+      ),
+  )
+  @mock.patch.object(
+      vm_util, 'IssueCommand', return_value=('fake_stdout', 'fake_stderr', 0)
+  )
+  def testCreateEngineFlag(
+      self, mock_issue, dataproc_engine, expected_engine_flag
+  ):
+    with flagsaver.flagsaver((gcp_flags.GCP_DATAPROC_ENGINE, dataproc_engine)):
+      cluster = LocalGcpDpbDataproc(GetClusterSpec())
+      cluster._Create()
+    self.assertEqual(mock_issue.call_count, 1)
+    command_string = ' '.join(mock_issue.call_args[0][0])
+    self.assertIn(expected_engine_flag, command_string)
+    self.assertNotIn('--tier', command_string)
 
   @mock.patch.object(
       vm_util, 'IssueCommand', return_value=('fake_stdout', 'fake_stderr', 0)
@@ -282,7 +312,6 @@ class GcpDpbDataprocTestCase(pkb_common_test_case.PkbCommonTestCase):
             'spark.dataproc.engine=default,'
             'spark.dataproc.lightningEngine.runtime=default'
         ),
-        'dataproc_tier': 'standard',
         'dpb_cluster_properties': '',
         'dpb_dynamic_allocation': True,
         'dataproc_engine': 'default',
@@ -290,6 +319,22 @@ class GcpDpbDataprocTestCase(pkb_common_test_case.PkbCommonTestCase):
         'dpb_extra_jars': '',
     }
     self.assertEqual(cluster.GetResourceMetadata(), expected_metadata)
+
+  def testGetMetadataLightningEngine(self):
+    with flagsaver.flagsaver(
+        (gcp_flags.GCP_DATAPROC_ENGINE, 'lightningEngine'),
+        (gcp_flags.GCP_DATAPROC_LIGHTNING_ENGINE_RUNTIME, 'native'),
+    ):
+      cluster = LocalGcpDpbDataproc(GetClusterSpec())
+    metadata = cluster.GetResourceMetadata()
+    self.assertEqual(metadata['dataproc_engine'], 'lightningEngine')
+    self.assertEqual(metadata['dataproc_lightning_engine_runtime'], 'native')
+    self.assertEqual(
+        metadata['dpb_job_properties'],
+        'spark.dataproc.engine=lightningEngine,'
+        'spark.dataproc.lightningEngine.runtime=native',
+    )
+    self.assertNotIn('dataproc_tier', metadata)
 
 
 class LocalGcpDpbDPGKE(gcp_dpb_dataproc.GcpDpbDpgke):

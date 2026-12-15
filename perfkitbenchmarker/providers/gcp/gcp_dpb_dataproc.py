@@ -62,6 +62,10 @@ serverless_disk_to_hdfs_map = {
     'standard': 'HDD',
     'premium': 'Local SSD',
 }
+_DATAPROC_ENGINE_TO_GCLOUD_FLAG = {
+    dpb_constants.DATAPROC_DEFAULT_ENGINE: 'default',
+    dpb_constants.DATAPROC_LIGHTNING_ENGINE: 'lightning',
+}
 _DATAPROC_SERVERLESS_PRICES = (
     gcp_dpb_dataproc_serverless_prices.DATAPROC_SERVERLESS_PRICES
 )
@@ -175,7 +179,6 @@ class GcpDpbDataproc(GcpDpbBaseDataproc):
 
   def _InitializeMetadata(self) -> None:
     super()._InitializeMetadata()
-    self.metadata['dataproc_tier'] = gcp_flags.GCP_DATAPROC_TIER.value
     self.metadata['dataproc_engine'] = gcp_flags.GCP_DATAPROC_ENGINE.value
     self.metadata['dataproc_lightning_engine_runtime'] = (
         gcp_flags.GCP_DATAPROC_LIGHTNING_ENGINE_RUNTIME.value
@@ -276,7 +279,9 @@ class GcpDpbDataproc(GcpDpbBaseDataproc):
     if FLAGS.dpb_initialization_actions:
       cmd.flags['initialization-actions'] = FLAGS.dpb_initialization_actions
 
-    cmd.flags['tier'] = gcp_flags.GCP_DATAPROC_TIER.value
+    cmd.flags['engine'] = _DATAPROC_ENGINE_TO_GCLOUD_FLAG[
+        gcp_flags.GCP_DATAPROC_ENGINE.value
+    ]
 
     # Ideally DpbServiceSpec would have a network spec, which we would create to
     # Resolve the name, but because EMR provisions its own VPC and we are

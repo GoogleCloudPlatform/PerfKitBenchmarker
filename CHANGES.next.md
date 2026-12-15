@@ -139,6 +139,9 @@
     `failing_queries_stream_{i}` keys and unified `failing_queries` as
     `;`-separated `([<iter>][/<stream>]:)<queries>` (e.g., `iter1/0:2,3`), with
     cluster metadata now aggregating all iterations.
+-   Removed `--gcp_dataproc_tier` flag and `dataproc_tier` metadata; Dataproc
+    cluster creation now passes `--engine` (mapped from `--gcp_dataproc_engine`)
+    instead of the deprecated `--tier` flag.
 
 ### New features:
 

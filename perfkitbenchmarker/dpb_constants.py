@@ -47,10 +47,6 @@ UNMANAGED_SERVICES = [
     UNMANAGED_SPARK_CLUSTER,
 ]
 
-# Supported Dataproc GCE Cluster tiers
-DATAPROC_STANDARD_TIER = 'standard'
-DATAPROC_PREMIUM_TIER = 'premium'
-
 # Supported Dataproc GCE Cluster Engine
 DATAPROC_DEFAULT_ENGINE = 'default'
 DATAPROC_LIGHTNING_ENGINE = 'lightningEngine'

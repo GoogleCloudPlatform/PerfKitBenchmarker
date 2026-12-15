@@ -645,12 +645,6 @@ GCE_PERFORMANCE_MONITORING_UNIT = flags.DEFINE_enum(
     ['standard', 'architectural', 'enhanced'],
     'Whether to enable PMU when creating a VM.',
 )
-GCP_DATAPROC_TIER = flags.DEFINE_enum(
-    'gcp_dataproc_tier',
-    dpb_constants.DATAPROC_STANDARD_TIER,
-    [dpb_constants.DATAPROC_STANDARD_TIER, dpb_constants.DATAPROC_PREMIUM_TIER],
-    'Dataproc tier to use for Dataproc GCE clusters.',
-)
 GCP_DATAPROC_ENGINE = flags.DEFINE_enum(
     'gcp_dataproc_engine',
     dpb_constants.DATAPROC_DEFAULT_ENGINE,
@@ -658,8 +652,7 @@ GCP_DATAPROC_ENGINE = flags.DEFINE_enum(
         dpb_constants.DATAPROC_DEFAULT_ENGINE,
         dpb_constants.DATAPROC_LIGHTNING_ENGINE,
     ],
-    'Dataproc engine to use for Dataproc GCE clusters. Unlike gcloud it'
-    ' defaults to "default" regardless of chosen tier.',
+    'Dataproc engine to use for Dataproc GCE clusters.',
 )
 GCP_DATAPROC_LIGHTNING_ENGINE_RUNTIME = flags.DEFINE_enum(
     'gcp_dataproc_lightning_engine_runtime',
