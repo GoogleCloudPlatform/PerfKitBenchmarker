@@ -796,3 +796,6 @@
     occupancy after preload, expose Cassandra CommitLog sync and
     `trickle_fsync_interval` flags, and scale snapshot disk-headroom checks by
     compaction strategy.
+-   Omit global `filename` in `fio-parent.job` when
+    `--fio_separate_jobs_for_disks` is enabled so per-disk jobs target only
+    their own device.

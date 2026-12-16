@@ -11,7 +11,7 @@ ramp_time={{ramptime}}
 {%- if runtime > 0 or ramptime > 0 %}
 time_based
 {%- endif %}
-{%- if filename is not none %}
+{%- if filename is not none and not separate_jobs %}
 filename={{filename}}
 {%- endif %}
 do_verify=0

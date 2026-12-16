@@ -76,6 +76,59 @@ class FioUtitTest(pkb_common_test_case.PkbCommonTestCase):
     expected_job_file = '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\nramp_time=120\ntime_based\ndo_verify=0\nverify_fatal=0\ngroup_reporting=1\nrandrepeat=0\nnorandommap=0\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1.0]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/tmp/disk/path\n\n[rand_4k_read_100%-io-depth-1-num-jobs-1.1]\nstonewall\nrw=randread\nblocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/tmp/disk/path'
     self.assertMultiLineEqual(expected_job_file, generated_job_file)
 
+  @flagsaver.flagsaver(
+      fio_runtime=30,
+      fio_target_mode='against_device_without_fill',
+      fio_separate_jobs_for_disks=True,
+      fio_run_parallel_jobs_on_disks=True,
+  )
+  def testJobRenderingForMultipleRawDevicesWithSeparateJobs(self):
+    disk0 = copy.deepcopy(self.disks[0])
+    disk0.device_path = '/dev/sda'
+    disk1 = copy.deepcopy(self.disks[0])
+    disk1.device_path = '/dev/sdb'
+    generated_job_file = utils.GenerateJobFile(
+        [disk0, disk1],
+        ['rand_4k_read_100%_iodepth-1_numjobs-1'],
+        {},
+        'fio-parent.job',
+    )
+    expected_job_file = (
+        '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\n'
+        'ramp_time=120\ntime_based\ndo_verify=0\nverify_fatal=0\n'
+        'group_reporting=1\nrandrepeat=0\nnorandommap=0\n\n'
+        '[rand_4k_read_100%-io-depth-1-num-jobs-1.0]\nstonewall\nrw=randread\n'
+        'blocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/dev/sda\n\n'
+        '[rand_4k_read_100%-io-depth-1-num-jobs-1.1]\nrw=randread\n'
+        'blocksize=4k\niodepth=1\nsize=100%\nnumjobs=1\nfilename=/dev/sdb'
+    )
+    self.assertMultiLineEqual(expected_job_file, generated_job_file)
+
+  @flagsaver.flagsaver(
+      fio_runtime=30,
+      fio_target_mode='against_device_without_fill',
+      fio_separate_jobs_for_disks=False,
+  )
+  def testJobRenderingForMultipleRawDevicesSharedJob(self):
+    disk0 = copy.deepcopy(self.disks[0])
+    disk0.device_path = '/dev/sda'
+    disk1 = copy.deepcopy(self.disks[0])
+    disk1.device_path = '/dev/sdb'
+    generated_job_file = utils.GenerateJobFile(
+        [disk0, disk1],
+        ['rand_4k_read_100%_iodepth-1_numjobs-1'],
+        {},
+        'fio-parent.job',
+    )
+    expected_job_file = (
+        '[global]\nioengine=libaio\ninvalidate=1\ndirect=1\nruntime=30\n'
+        'ramp_time=120\ntime_based\nfilename=/dev/sda:/dev/sdb\ndo_verify=0\n'
+        'verify_fatal=0\ngroup_reporting=1\nrandrepeat=0\nnorandommap=0\n\n'
+        '[rand_4k_read_100%-io-depth-1-num-jobs-1]\nstonewall\nrw=randread\n'
+        'blocksize=4k\niodepth=1\nsize=100%\nnumjobs=1'
+    )
+    self.assertMultiLineEqual(expected_job_file, generated_job_file)
+
   @flagsaver.flagsaver(fio_runtime=30, fio_norandommap=True)
   def testJobRenderingWithNoRandomMap(self):
     generated_job_file = utils.GenerateJobFile(
