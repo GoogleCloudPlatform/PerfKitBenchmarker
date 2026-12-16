@@ -19,12 +19,12 @@ from unittest import mock
 
 from absl import flags
 from absl.testing import flagsaver
-from perfkitbenchmarker import edw_benchmark_results_aggregator as results_aggregator
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker.linux_benchmarks import edw_conversational_analytics_benchmark
 from perfkitbenchmarker.providers.gcp import bigquery
 from perfkitbenchmarker.providers.snowflake import snowflake
+from perfkitbenchmarker.resources.edw import edw_benchmark_results_aggregator as results_aggregator
+from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
 FLAGS = flags.FLAGS

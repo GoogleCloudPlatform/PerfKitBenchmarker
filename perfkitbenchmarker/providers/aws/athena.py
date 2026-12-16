@@ -22,11 +22,11 @@ from typing import Any, Dict
 
 from absl import flags
 from perfkitbenchmarker import data
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.aws import s3
 from perfkitbenchmarker.providers.aws import util
+from perfkitbenchmarker.resources.edw import edw_service
 
 LATEST_CLIENT_JAR = 'athena-java-client-2.1.jar'
 

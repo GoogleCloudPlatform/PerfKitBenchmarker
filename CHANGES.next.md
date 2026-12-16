@@ -142,6 +142,7 @@
 -   Removed `--gcp_dataproc_tier` flag and `dataproc_tier` metadata; Dataproc
     cluster creation now passes `--engine` (mapped from `--gcp_dataproc_engine`)
     instead of the deprecated `--tier` flag.
+-   Move & refactor EDW resources to their own directory.
 
 ### New features:
 

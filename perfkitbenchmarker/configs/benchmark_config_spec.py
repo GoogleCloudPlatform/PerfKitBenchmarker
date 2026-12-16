@@ -24,7 +24,6 @@ from perfkitbenchmarker import app_service
 from perfkitbenchmarker import cluster
 from perfkitbenchmarker import data_discovery_service
 from perfkitbenchmarker import dpb_constants
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import flag_util
 from perfkitbenchmarker import key
@@ -44,6 +43,7 @@ from perfkitbenchmarker.resources import example_resource_spec
 from perfkitbenchmarker.resources import jobs_setter
 from perfkitbenchmarker.resources import managed_ai_model_spec
 from perfkitbenchmarker.resources import spanner_omni_cluster_spec
+from perfkitbenchmarker.resources.edw import edw_service
 from perfkitbenchmarker.resources.pinecone import pinecone_resource_spec
 from perfkitbenchmarker.resources.vertex_vector_search import vvs_resource_spec
 

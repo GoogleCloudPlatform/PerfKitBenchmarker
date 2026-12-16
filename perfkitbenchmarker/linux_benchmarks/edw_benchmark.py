@@ -23,8 +23,8 @@ import logging
 import os
 from absl import flags
 from perfkitbenchmarker import configs
-from perfkitbenchmarker import edw_benchmark_results_aggregator as results_aggregator
-from perfkitbenchmarker import edw_service
+from perfkitbenchmarker.resources.edw import edw_benchmark_results_aggregator as results_aggregator
+from perfkitbenchmarker.resources.edw import edw_service
 
 BENCHMARK_NAME = 'edw_benchmark'
 

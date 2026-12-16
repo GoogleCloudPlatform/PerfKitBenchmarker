@@ -21,13 +21,13 @@ from typing import Any
 
 from absl import flags
 from perfkitbenchmarker import configs
-from perfkitbenchmarker import edw_benchmark_results_aggregator as results_aggregator
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import bigquery
 from perfkitbenchmarker.providers.gcp import looker
 from perfkitbenchmarker.providers.snowflake import snowflake
+from perfkitbenchmarker.resources.edw import edw_benchmark_results_aggregator as results_aggregator
+from perfkitbenchmarker.resources.edw import edw_service
 
 BENCHMARK_NAME = 'edw_conversational_analytics_benchmark'
 

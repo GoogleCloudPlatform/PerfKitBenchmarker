@@ -27,8 +27,8 @@ from typing import Any
 from absl import flags
 from perfkitbenchmarker import benchmark_spec as bm_spec
 from perfkitbenchmarker import configs
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import sample
+from perfkitbenchmarker.resources.edw import edw_service
 
 
 BENCHMARK_NAME = 'edw_create_index_benchmark'
