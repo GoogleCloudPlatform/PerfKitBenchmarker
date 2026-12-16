@@ -698,6 +698,8 @@ class ConversationalAnalyticsClientInterface(
     metadata = super().GetMetadata()
     metadata['ca_chat_mode'] = BQ_CA_CHAT_MODE.value
     metadata['ca_thinking_mode'] = BQ_CA_THINKING_MODE.value
+    if BQ_CA_DATA_AGENT.value:
+      metadata['bq_ca_data_agent'] = BQ_CA_DATA_AGENT.value
     return metadata
 
   @override

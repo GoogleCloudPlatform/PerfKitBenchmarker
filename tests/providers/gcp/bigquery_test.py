@@ -866,6 +866,27 @@ class BigqueryTestCase(pkb_common_test_case.PkbCommonTestCase):
     )
 
   @flagsaver.flagsaver(
+      (bigquery.BQ_CA_CHAT_MODE, 'data_agent'),
+      (bigquery.BQ_CA_THINKING_MODE, 'THINKING'),
+      (bigquery.BQ_CA_DATA_AGENT, 'test-data-agent'),
+  )
+  def testConversationalAnalyticsClientInterfaceGetMetadataWithDataAgent(self):
+    interface = bigquery.ConversationalAnalyticsClientInterface(
+        PROJECT_ID, DATASET_ID
+    )
+
+    self.assertDictEqual(
+        interface.GetMetadata(),
+        {
+            'fetches_results_immediately': 'True',
+            'ca_client': 'bq_data_agent',
+            'ca_chat_mode': 'data_agent',
+            'ca_thinking_mode': 'THINKING',
+            'bq_ca_data_agent': 'test-data-agent',
+        },
+    )
+
+  @flagsaver.flagsaver(
       (
           gcp_flags.GCP_SERVICE_ACCOUNT_KEY_FILE,
           '/path/to/SERVICE_ACCOUNT_KEY_FILE',
