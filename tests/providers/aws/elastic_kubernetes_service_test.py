@@ -550,6 +550,28 @@ class EksAutoClusterTest(BaseEksTest):
     with self.assertRaises(errors.Config.InvalidValue):
       cluster._Create()
 
+  @mock.patch.object(kubernetes_commands, 'ApplyManifest')
+  @mock.patch.object(elastic_kubernetes_service.BaseEksCluster, '_PostCreate')
+  def testPostCreateAppliesOnDemandGpuNodepoolForNonRareGpu(
+      self, _, mock_apply_manifest
+  ):
+    spec = container_spec.ContainerClusterSpec(
+        'NAME',
+        cloud='AWS',
+        type='Auto',
+        vm_spec={
+            'AWS': {'gpu_type': 'l4', 'gpu_count': 1, 'zone': 'us-west-2'}
+        },
+    )
+    cluster = elastic_kubernetes_service.EksAutoCluster(spec)
+    cluster._PostCreate()
+    mock_apply_manifest.assert_called_once_with(
+        'container/auto/nodepool.yaml.j2',
+        CLUSTER_NAME=cluster.name,
+        NODEPOOL_NAME='gpu-nodepool',
+        CAPACITY_TYPE='on-demand',
+    )
+
 
 class InferenceS3StorageTest(BaseEksTest):
   """Tests S3 PV/PVC apply for kubernetes_ai_inference on AWS."""

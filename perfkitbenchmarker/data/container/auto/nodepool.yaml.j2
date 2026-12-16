@@ -2,7 +2,7 @@
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
-  name: spot-nodepool
+  name: {{ NODEPOOL_NAME }}
 spec:
   template:
     spec:
@@ -12,7 +12,7 @@ spec:
           values: ["linux"]
         - key: karpenter.sh/capacity-type
           operator: In
-          values: ["spot"]
+          values: ["{{ CAPACITY_TYPE }}"]
       nodeClassRef:
         group: eks.amazonaws.com
         kind: NodeClass

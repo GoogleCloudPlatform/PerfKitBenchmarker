@@ -32,7 +32,6 @@ from urllib import parse
 from absl import flags
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
-from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import virtual_machine_spec
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.aws import aws_disk
@@ -614,10 +613,18 @@ class EksAutoCluster(BaseEksCluster):
   def _PostCreate(self):
     """Performs post-creation steps for the cluster."""
     super()._PostCreate()
-    if self.use_spot:
+    if self.use_spot or self.gpu_type:
+      # Non-rare GPU workloads (eg L4/g6) also need a custom NodePool.
+      nodepool_name = 'gpu-nodepool'
+      capacity_type = 'on-demand'
+      if self.use_spot:
+        nodepool_name = 'spot-nodepool'
+        capacity_type = 'spot'
       kubernetes_commands.ApplyManifest(
           'container/auto/nodepool.yaml.j2',
           CLUSTER_NAME=self.name,
+          NODEPOOL_NAME=nodepool_name,
+          CAPACITY_TYPE=capacity_type,
       )
     if aws_flags.EKS_INSTALL_S3_CSI_ADDON.value:
       self._InstallS3CsiAddon()
@@ -1305,7 +1312,7 @@ class EksKarpenterCluster(BaseEksCluster):
     # Ensure ALB ingress support: installs AWS Load Balancer Controller.
     if FLAGS.eks_install_alb_controller:
       self._InstallAwsLoadBalancerController()
-    if virtual_machine.GPU_TYPE.value:
+    if self.gpu_type:
       # Install NVIDIA drivers.
       vm_util.IssueCommand(
           [
