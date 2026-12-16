@@ -51,7 +51,6 @@ provision_relational_db:
     vm_groups:
       clients:
         vm_spec: *default_dual_core
-        disk_spec: *default_500_gb
 """
 
 
