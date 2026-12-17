@@ -298,6 +298,14 @@ AWS_CREATE_DISKS_WITH_VM = flags.DEFINE_boolean(
     True,
     'Whether to create disks at VM creation time. Defaults to True.',
 )
+AWS_DISK_ENCRYPTION = flags.DEFINE_bool(
+    'aws_disk_encryption',
+    True,
+    'Whether to encrypt EBS boot and data volumes on creation. Defaults to'
+    ' True in PKB, while AWS EC2 defaults to unencrypted unless'
+    ' account-level default encryption is enabled; pass'
+    ' --noaws_disk_encryption to use the AWS default.',
+)
 # TODO(user): Create a spec for aurora.
 AURORA_STORAGE_TYPE = flags.DEFINE_enum(
     'aws_aurora_storage_type',

@@ -532,6 +532,9 @@
 -   Add Spark 3.x engine support (`--dpb_tpcx_hs_engine=spark`),
     `--dpb_tpcx_hs_job_properties`, and named MapReduce/Spark configs to
     `dpb_tpcx_hs_benchmark`, and return driver output from Dataproc `SubmitJob`.
+-   Add `--aws_disk_encryption` flag (default `True`) to encrypt AWS EBS boot
+    and data volumes on creation, and report resource-based `ebs_encrypted` VM
+    metadata from EC2 `describe-volumes`.
 
 ### Bug fixes and maintenance updates:
 

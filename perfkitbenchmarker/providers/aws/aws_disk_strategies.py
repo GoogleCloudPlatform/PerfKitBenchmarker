@@ -162,6 +162,8 @@ class CreateRemoteDiskStrategy(AWSCreateDiskStrategy):
         if aws_flags.AWS_EBS_CARD_COUNT.value > 1:
           ebs_block['EbsCardIndex'] = i % aws_flags.AWS_EBS_CARD_COUNT.value
         ebs_block['DeleteOnTermination'] = True
+        if aws_flags.AWS_DISK_ENCRYPTION.value:
+          ebs_block['Encrypted'] = True
         if disk_spec.provisioned_iops and disk_spec.disk_type in [
             aws_disk.IO1,
             aws_disk.IO2,

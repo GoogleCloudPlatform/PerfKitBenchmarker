@@ -242,8 +242,9 @@ def GetBlockDeviceMap(vm: 'AwsVirtualMachine'):
 
   Returns:
     The json representation of the block device map.
-    If self.boot_disk_size and self.image are provided, the block device map
-    will include the specification for the root volume.
+    If vm.boot_disk_size is specified or boot disk encryption is enabled
+    (--aws_disk_encryption or --aws_vm_hibernate), the block device map will
+    include the specification for the root volume.
     If the machine type has non-NVME local disks, the block device map will
     also include the specification for these local ssd(s).
     NVME local disks do not need block device mappings.
@@ -254,18 +255,25 @@ def GetBlockDeviceMap(vm: 'AwsVirtualMachine'):
     ValueError: If required parameters are not passed.
   """
   mappings = []
-  if vm.boot_disk_size is not None:
+  encrypt_boot_disk = (
+      aws_flags.AWS_DISK_ENCRYPTION.value or FLAGS.aws_vm_hibernate
+  )
+  if vm.boot_disk_size is not None or encrypt_boot_disk:
     if vm.image is None:
-      raise ValueError('Image must be provided if boot_disk_size is specified')
+      raise ValueError(
+          'Image must be provided if boot_disk_size or boot disk encryption is'
+          ' specified'
+      )
     if vm.region is None:
       raise ValueError('Region must be provided if image is specified')
     root_block_device = GetRootBlockDeviceSpecForImage(vm.image, vm.region)
-    root_block_device['Ebs']['VolumeSize'] = vm.boot_disk_size
-    # The 'Encrypted' key must be removed or the CLI will complain
-    if not FLAGS.aws_vm_hibernate:
-      root_block_device['Ebs'].pop('Encrypted')
-    else:
+    if vm.boot_disk_size is not None:
+      root_block_device['Ebs']['VolumeSize'] = vm.boot_disk_size
+    if encrypt_boot_disk:
       root_block_device['Ebs']['Encrypted'] = True
+    else:
+      # The 'Encrypted' key must be removed or the CLI will complain
+      root_block_device['Ebs'].pop('Encrypted', None)
     mappings.append(root_block_device)
   mappings.extend(vm.create_disk_strategy.GetBlockDeviceMap())
 
@@ -559,6 +567,7 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
   create_disk_strategy: aws_disk_strategies.AWSCreateDiskStrategy
   device_by_disk_spec_id: dict[int, str]
   disk_identifiers_by_device: dict[str, aws_disk.AWSDiskIdentifiers]
+  _ebs_volume_encrypted: dict[str, bool]
   host: AwsDedicatedHost | None
   id: str | None
   instance_profile: str | None
@@ -657,6 +666,7 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
     # this is a mapping of known device name to AWS-side identifiers.
     # AWS-side identifiers are assigned by AWS at creation time.
     self.disk_identifiers_by_device = {}
+    self._ebs_volume_encrypted = {}
     self.create_disk_strategy = aws_disk_strategies.GetCreateDiskStrategy(
         self, None, 0  # pyrefly: ignore[bad-argument-type]
     )
@@ -877,12 +887,13 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
     if 'BlockDeviceMappings' in instance:
       block_devices = instance['BlockDeviceMappings']
       for device in block_devices:
-        if 'Ebs' not in device and 'VolumeId' not in device['Ebs']:
+        if 'Ebs' not in device or 'VolumeId' not in device['Ebs']:
           continue
         volume_id = device['Ebs']['VolumeId']
         device_name = device['DeviceName']
         self.LogDeviceByName(device_name, volume_id, device_name)
         util.AddDefaultTags(volume_id, self.region)
+    self._UpdateEbsVolumeEncryption()
 
   def _ConfigureEfa(self, instance):
     """Configuare EFA and associate Elastic IP.
@@ -1573,10 +1584,18 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
     """Records the deterministic disk_spec order to device name for lookup."""
     self.device_by_disk_spec_id[disk_spec_id] = device_name
 
-  def LogDeviceByName(self, device_name, volume_id, path=None):
+  def LogDeviceByName(
+      self,
+      device_name,
+      volume_id,
+      path=None,
+      encrypted: bool | None = None,
+  ):
     """Records disk identifiers to device name for lookup."""
     aws_ids = aws_disk.AWSDiskIdentifiers(volume_id=volume_id, path=path)
     self.disk_identifiers_by_device[device_name] = aws_ids
+    if volume_id and encrypted is not None:
+      self._ebs_volume_encrypted[volume_id] = bool(encrypted)
 
   def AddMetadata(self, **kwargs):
     """Adds metadata to the VM."""
@@ -1647,6 +1666,29 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
     """
     return self.spot_status_code
 
+  def _UpdateEbsVolumeEncryption(self) -> None:
+    """Queries EC2 describe-volumes for unchecked attached EBS volumes."""
+    unchecked_volume_ids = sorted({
+        disk_id.volume_id
+        for disk_id in self.disk_identifiers_by_device.values()
+        if disk_id.volume_id
+        and disk_id.volume_id not in self._ebs_volume_encrypted
+    })
+    if not unchecked_volume_ids:
+      return
+    describe_cmd = util.AWS_PREFIX + [
+        'ec2',
+        'describe-volumes',
+        f'--region={self.region}',
+        f'--filters=Name=volume-id,Values={",".join(unchecked_volume_ids)}',
+    ]
+    stdout, _ = util.IssueRetryableCommand(describe_cmd)
+    response = json.loads(stdout)
+    for volume in response.get('Volumes', []):
+      volume_id = volume.get('VolumeId')
+      if volume_id and 'Encrypted' in volume:
+        self._ebs_volume_encrypted[volume_id] = bool(volume['Encrypted'])
+
   def GetResourceMetadata(self):
     """Returns a dict containing metadata about the VM.
 
@@ -1656,6 +1698,17 @@ class AwsVirtualMachine(virtual_machine.BaseVirtualMachine):
     result = super().GetResourceMetadata()
     result['boot_disk_type'] = self.DEFAULT_ROOT_DISK_TYPE
     result['boot_disk_size'] = self.boot_disk_size
+    if self.created:
+      self._UpdateEbsVolumeEncryption()
+    ebs_volume_ids = {
+        disk_id.volume_id
+        for disk_id in self.disk_identifiers_by_device.values()
+        if disk_id.volume_id
+    }
+    if ebs_volume_ids and ebs_volume_ids <= self._ebs_volume_encrypted.keys():
+      result['ebs_encrypted'] = all(
+          self._ebs_volume_encrypted[vol_id] for vol_id in ebs_volume_ids
+      )
     if self.use_dedicated_host:
       result['num_vms_per_host'] = self.num_vms_per_host
     result['nic_count'] = self.network_eni_count

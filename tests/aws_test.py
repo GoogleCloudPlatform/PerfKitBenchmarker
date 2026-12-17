@@ -368,6 +368,8 @@ class AwsVirtualMachineTestCase(pkb_common_test_case.PkbCommonTestCase):
 
     self.response = OpenJSONData('aws-describe-instance.json')
     self.sir_response = OpenJSONData('aws-describe-spot-instance-requests.json')
+    self.describe_image_output = OpenJSONData('describe_image_output.txt')
+    util.IssueRetryableCommand.return_value = (self.describe_image_output, '')
     self.vm.network.is_static = False
     self.vm.network.regional_network.vpc.default_security_group_id = 'sg-1234'
 
@@ -572,6 +574,11 @@ class AwsVirtualMachineTestCase(pkb_common_test_case.PkbCommonTestCase):
             '--network-interfaces',
             'AssociatePublicIpAddress=True,DeviceIndex=0,Groups=sg-1234,InterfaceType=interface,NetworkCardIndex=0,SubnetId=subnet-id',
             (
+                '--block-device-mappings=[{"DeviceName": "/dev/sda1", "Ebs":'
+                ' {"DeleteOnTermination": true, "SnapshotId": "snap-826344d5",'
+                ' "VolumeSize": 8, "VolumeType": "gp2", "Encrypted": true}}]'
+            ),
+            (
                 '--placement=AvailabilityZone=us-east-1a,GroupName=placement_group_name'
             ),
             (
@@ -718,11 +725,213 @@ class AwsVirtualMachineTestCase(pkb_common_test_case.PkbCommonTestCase):
     vm._PostCreate()
     self.assertEqual(vm.official_create_time, 1784116800)
 
+  @flagsaver.flagsaver(aws_disk_encryption=True)
+  def testCreateVmBlockDeviceMappingsEncrypted(self):
+    aws_cmd = CreateVm()
+    self.assertRegex(
+        aws_cmd,
+        r'run-instances .*--block-device-mappings=.*"Encrypted": true',
+    )
+
+  @flagsaver.flagsaver(aws_disk_encryption=False)
+  def testCreateVmBlockDeviceMappingsUnencrypted(self):
+    aws_cmd = CreateVm()
+    self.assertNotRegex(aws_cmd, r'--block-device-mappings')
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='all_encrypted_even_with_flag_false',
+          aws_disk_encryption=False,
+          volumes=[
+              {'VolumeId': 'vol-boot', 'Encrypted': True},
+              {'VolumeId': 'vol-data1', 'Encrypted': True},
+          ],
+          expected_ebs_encrypted=True,
+      ),
+      dict(
+          testcase_name='heterogeneous_boot_encrypted_data_unencrypted',
+          aws_disk_encryption=True,
+          volumes=[
+              {'VolumeId': 'vol-boot', 'Encrypted': True},
+              {'VolumeId': 'vol-data1', 'Encrypted': False},
+          ],
+          expected_ebs_encrypted=False,
+      ),
+      dict(
+          testcase_name='heterogeneous_boot_unencrypted_data_encrypted',
+          aws_disk_encryption=True,
+          volumes=[
+              {'VolumeId': 'vol-boot', 'Encrypted': False},
+              {'VolumeId': 'vol-data1', 'Encrypted': True},
+          ],
+          expected_ebs_encrypted=False,
+      ),
+      dict(
+          testcase_name='all_unencrypted',
+          aws_disk_encryption=False,
+          volumes=[{'VolumeId': 'vol-boot', 'Encrypted': False}],
+          expected_ebs_encrypted=False,
+      ),
+  )
+  def testPostCreateAndGetResourceMetadataEbsEncrypted(
+      self, aws_disk_encryption, volumes, expected_ebs_encrypted
+  ):
+    self.enter_context(
+        mock.patch.object(util, 'AddDefaultTags', autospec=True, spec_set=True)
+    )
+    vm = InitVm()
+    vm.created = True
+    block_device_mappings = [
+        {
+            'DeviceName': f'/dev/sd{chr(ord("a") + i)}',
+            'Ebs': {'VolumeId': vol['VolumeId']},
+        }
+        for i, vol in enumerate(volumes)
+    ]
+    block_device_mappings.append(
+        {'DeviceName': '/dev/sdz', 'VirtualName': 'ephemeral0'}
+    )
+    describe_instances_response = {
+        'Reservations': [{
+            'Instances': [{
+                'PublicIpAddress': '10.0.0.1',
+                'PrivateIpAddress': '10.0.0.2',
+                'SecurityGroups': [{'GroupId': None}],
+                'NetworkInterfaces': [{
+                    'Attachment': {'DeviceIndex': 0},
+                    'PrivateIpAddress': '10.0.0.2',
+                }],
+                'BlockDeviceMappings': block_device_mappings,
+            }]
+        }]
+    }
+    describe_volumes_response = {'Volumes': volumes}
+    util.IssueRetryableCommand.side_effect = [
+        (json.dumps(describe_instances_response), ''),
+        (json.dumps(describe_volumes_response), ''),
+    ]
+
+    with flagsaver.flagsaver(aws_disk_encryption=aws_disk_encryption):
+      vm._PostCreate()
+      expected_volume_ids = ','.join(sorted(v['VolumeId'] for v in volumes))
+      util.IssueRetryableCommand.assert_called_with([
+          'aws',
+          '--output',
+          'json',
+          'ec2',
+          'describe-volumes',
+          '--region=us-east-1',
+          f'--filters=Name=volume-id,Values={expected_volume_ids}',
+      ])
+      metadata = vm.GetResourceMetadata()
+
+    self.assertIs(metadata['ebs_encrypted'], expected_ebs_encrypted)
+    self.assertEqual(util.IssueRetryableCommand.call_count, 2)
+
+  def testGetResourceMetadataIgnoresNonEbsLocalDisk(self):
+    self.enter_context(
+        mock.patch.object(util, 'AddDefaultTags', autospec=True, spec_set=True)
+    )
+    vm = InitVm()
+    vm.created = True
+    describe_instances_response = {
+        'Reservations': [{
+            'Instances': [{
+                'PublicIpAddress': '10.0.0.1',
+                'PrivateIpAddress': '10.0.0.2',
+                'SecurityGroups': [{'GroupId': None}],
+                'NetworkInterfaces': [{
+                    'Attachment': {'DeviceIndex': 0},
+                    'PrivateIpAddress': '10.0.0.2',
+                }],
+                'BlockDeviceMappings': [
+                    {
+                        'DeviceName': '/dev/sda1',
+                        'Ebs': {'VolumeId': 'vol-boot'},
+                    },
+                ],
+            }]
+        }]
+    }
+    describe_volumes_response = {
+        'Volumes': [{'VolumeId': 'vol-boot', 'Encrypted': True}]
+    }
+    util.IssueRetryableCommand.side_effect = [
+        (json.dumps(describe_instances_response), ''),
+        (json.dumps(describe_volumes_response), ''),
+    ]
+
+    vm._PostCreate()
+    vm.LogDeviceByName('/dev/nvme1n1', None, '/dev/nvme1n1')
+    metadata = vm.GetResourceMetadata()
+
+    self.assertTrue(metadata['ebs_encrypted'])
+    self.assertEqual(util.IssueRetryableCommand.call_count, 2)
+
+  def testGetResourceMetadataLazyUpdateEbsVolumeEncryption(self):
+    self.vm.created = True
+    self.vm.LogDeviceByName('/dev/sda1', 'vol-lazy1', '/dev/sda1')
+    util.IssueRetryableCommand.side_effect = [(
+        json.dumps({'Volumes': [{'VolumeId': 'vol-lazy1', 'Encrypted': True}]}),
+        '',
+    )]
+
+    first_metadata = self.vm.GetResourceMetadata()
+    second_metadata = self.vm.GetResourceMetadata()
+
+    self.assertTrue(first_metadata['ebs_encrypted'])
+    self.assertTrue(second_metadata['ebs_encrypted'])
+    util.IssueRetryableCommand.assert_called_once_with([
+        'aws',
+        '--output',
+        'json',
+        'ec2',
+        'describe-volumes',
+        '--region=us-east-1',
+        '--filters=Name=volume-id,Values=vol-lazy1',
+    ])
+
+  def testLogDeviceByNamePreservesRecordedEncryption(self):
+    self.vm.created = True
+    self.vm.LogDeviceByName('/dev/xvdf', 'vol-123', '/dev/xvdf', encrypted=True)
+    self.vm.LogDeviceByName('/dev/xvdf', 'vol-123', '/dev/nvme1n1')
+
+    metadata = self.vm.GetResourceMetadata()
+
+    self.assertTrue(metadata['ebs_encrypted'])
+    util.IssueRetryableCommand.assert_not_called()
+
+  def testGetResourceMetadataOmitsEbsEncryptedWhenNotCreated(self):
+    self.vm.created = False
+    self.vm.LogDeviceByName('/dev/sda1', 'vol-123', '/dev/sda1')
+
+    metadata = self.vm.GetResourceMetadata()
+
+    self.assertNotIn('ebs_encrypted', metadata)
+    util.IssueRetryableCommand.assert_not_called()
+
+  def testGetResourceMetadataOmitsEbsEncryptedWhenDescribeLacksEncrypted(self):
+    self.vm.created = True
+    self.vm.LogDeviceByName('/dev/sda1', 'vol-123', '/dev/sda1')
+    util.IssueRetryableCommand.side_effect = [(
+        json.dumps({'Volumes': [{'VolumeId': 'vol-123'}]}),
+        '',
+    )]
+
+    metadata = self.vm.GetResourceMetadata()
+
+    self.assertNotIn('ebs_encrypted', metadata)
+
 
 def CreateVm():
   """Returns the AWS run-instances command line."""
-  vm_util.IssueCommand.side_effect = [('', '', 0)]
-  util.IssueRetryableCommand.side_effect = [('', '', 0)]
+  vm_util.IssueCommand.side_effect = None
+  vm_util.IssueCommand.return_value = ('', '', 0)
+  util.IssueRetryableCommand.side_effect = None
+  util.IssueRetryableCommand.return_value = (
+      OpenJSONData('describe_image_output.txt'),
+      '',
+  )
   vm = CreateTestAwsVm()
   vm.network.regional_network = mock.Mock()
   vm.network.subnet = mock.Mock(id='subnet-1234')
@@ -820,36 +1029,232 @@ class AwsGetBlockDeviceMapTestCase(pkb_common_test_case.PkbCommonTestCase):
     )
     with open(path) as fp:
       self.describe_image_output = fp.read()
+    self.addCleanup(aws_disk.AwsDisk.available_device_letters_by_vm.clear)
 
+  @flagsaver.flagsaver(aws_disk_encryption=False)
   def testInvalidMachineType(self):
     self.aws_vm.machine_type = 'invalid'
     self.assertIsNone(aws_virtual_machine.GetBlockDeviceMap(self.aws_vm))
 
-  def testValidMachineTypeWithNoRootVolumeSize(self):
+  @flagsaver.flagsaver(aws_disk_encryption=False, aws_vm_hibernate=False)
+  def testNoRootVolumeWhenUnencryptedAndNoBootDiskSize(self):
     self.aws_vm.machine_type = 'c1.medium'
     actual = aws_virtual_machine.GetBlockDeviceMap(self.aws_vm)
     self.assertIsNone(actual)
+    util.IssueRetryableCommand.assert_not_called()
 
-  def testValidMachineTypeWithSpecifiedRootVolumeSize(self):
+  @flagsaver.flagsaver(aws_disk_encryption=True)
+  def testMissingImageRaisesWhenEncryptionEnabled(self):
+    self.aws_vm.boot_disk_size = None
+    self.aws_vm.image = None
+    self.aws_vm.region = 'us-west-2'
+    with self.assertRaisesRegex(ValueError, 'Image must be provided'):
+      aws_virtual_machine.GetBlockDeviceMap(self.aws_vm)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_encrypted_no_boot_disk_size',
+          boot_disk_size=None,
+          aws_disk_encryption=True,
+          aws_vm_hibernate=False,
+          expected_ebs={
+              'SnapshotId': 'snap-826344d5',
+              'DeleteOnTermination': True,
+              'VolumeType': 'gp2',
+              'VolumeSize': 8,
+              'Encrypted': True,
+          },
+      ),
+      dict(
+          testcase_name='encrypted_with_boot_disk_size',
+          boot_disk_size=35,
+          aws_disk_encryption=True,
+          aws_vm_hibernate=False,
+          expected_ebs={
+              'SnapshotId': 'snap-826344d5',
+              'DeleteOnTermination': True,
+              'VolumeType': 'gp2',
+              'VolumeSize': 35,
+              'Encrypted': True,
+          },
+      ),
+      dict(
+          testcase_name='unencrypted_with_boot_disk_size',
+          boot_disk_size=35,
+          aws_disk_encryption=False,
+          aws_vm_hibernate=False,
+          expected_ebs={
+              'SnapshotId': 'snap-826344d5',
+              'DeleteOnTermination': True,
+              'VolumeType': 'gp2',
+              'VolumeSize': 35,
+          },
+      ),
+      dict(
+          testcase_name='hibernate_forces_encryption_no_boot_disk_size',
+          boot_disk_size=None,
+          aws_disk_encryption=False,
+          aws_vm_hibernate=True,
+          expected_ebs={
+              'SnapshotId': 'snap-826344d5',
+              'DeleteOnTermination': True,
+              'VolumeType': 'gp2',
+              'VolumeSize': 8,
+              'Encrypted': True,
+          },
+      ),
+      dict(
+          testcase_name='hibernate_forces_encryption_with_boot_disk_size',
+          boot_disk_size=35,
+          aws_disk_encryption=False,
+          aws_vm_hibernate=True,
+          expected_ebs={
+              'SnapshotId': 'snap-826344d5',
+              'DeleteOnTermination': True,
+              'VolumeType': 'gp2',
+              'VolumeSize': 35,
+              'Encrypted': True,
+          },
+      ),
+  )
+  def testRootBlockDeviceMap(
+      self,
+      boot_disk_size,
+      aws_disk_encryption,
+      aws_vm_hibernate,
+      expected_ebs,
+  ):
     util.IssueRetryableCommand.side_effect = [(
         self.describe_image_output,
         None,
     )]
-    self.aws_vm.boot_disk_size = 35
+    self.aws_vm.boot_disk_size = boot_disk_size
     self.aws_vm.machine_type = 'c1.medium'
     self.aws_vm.image = 'ami-a9d276c9'
     self.aws_vm.region = 'us-west-2'
     expected = [{
         'DeviceName': '/dev/sda1',
-        'Ebs': {
-            'SnapshotId': 'snap-826344d5',
-            'DeleteOnTermination': True,
-            'VolumeType': 'gp2',
-            'VolumeSize': 35,
-        },
+        'Ebs': expected_ebs,
     }]
-    actual = json.loads(aws_virtual_machine.GetBlockDeviceMap(self.aws_vm))
+
+    with flagsaver.flagsaver(
+        aws_disk_encryption=aws_disk_encryption,
+        aws_vm_hibernate=aws_vm_hibernate,
+    ):
+      actual = json.loads(aws_virtual_machine.GetBlockDeviceMap(self.aws_vm))
+
     self.assertEqual(actual, expected)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='encrypted',
+          aws_disk_encryption=True,
+          expected_ebs={
+              'VolumeType': 'gp3',
+              'VolumeSize': 100,
+              'DeleteOnTermination': True,
+              'Encrypted': True,
+              'Iops': 3000,
+              'Throughput': 125,
+          },
+      ),
+      dict(
+          testcase_name='unencrypted',
+          aws_disk_encryption=False,
+          expected_ebs={
+              'VolumeType': 'gp3',
+              'VolumeSize': 100,
+              'DeleteOnTermination': True,
+              'Iops': 3000,
+              'Throughput': 125,
+          },
+      ),
+  )
+  def testRemoteDataDiskBlockDeviceMap(self, aws_disk_encryption, expected_ebs):
+    disk_spec = aws_disk.AwsDiskSpec(_COMPONENT, mount_point='/mountpoint')
+    disk_spec.disk_type = aws_disk.GP3
+    disk_spec.disk_size = 100
+    disk_spec.provisioned_iops = 3000
+    disk_spec.provisioned_throughput = 125
+    disk_spec.create_with_vm = True
+    self.aws_vm.create_disk_strategy = (
+        aws_disk_strategies.GetCreateDiskStrategy(self.aws_vm, disk_spec, 1)
+    )
+
+    with flagsaver.flagsaver(aws_disk_encryption=aws_disk_encryption):
+      actual = self.aws_vm.create_disk_strategy.GetBlockDeviceMap()
+
+    self.assertEqual(
+        actual,
+        [{
+            'DeviceName': '/dev/xvdaa',
+            'Ebs': expected_ebs,
+        }],
+    )
+
+  @flagsaver.flagsaver(aws_disk_encryption=True)
+  def testLocalDiskBlockDeviceMapUnencrypted(self):
+    disk_spec = aws_disk.AwsDiskSpec(_COMPONENT, mount_point='/mountpoint')
+    disk_spec.disk_type = disk.LOCAL
+    disk_spec.create_with_vm = True
+    self.aws_vm.max_local_disks = 1
+    self.aws_vm.create_disk_strategy = (
+        aws_disk_strategies.GetCreateDiskStrategy(self.aws_vm, disk_spec, 1)
+    )
+
+    actual = self.aws_vm.create_disk_strategy.GetBlockDeviceMap()
+
+    self.assertEqual(
+        actual,
+        [{
+            'DeviceName': '/dev/xvdaa',
+            'VirtualName': 'ephemeral0',
+        }],
+    )
+
+  @flagsaver.flagsaver(aws_disk_encryption=True)
+  def testGetBlockDeviceMapWithRootAndRemoteDisk(self):
+    util.IssueRetryableCommand.side_effect = [(
+        self.describe_image_output,
+        None,
+    )]
+    self.aws_vm.boot_disk_size = None
+    self.aws_vm.image = 'ami-a9d276c9'
+    self.aws_vm.region = 'us-west-2'
+    disk_spec = aws_disk.AwsDiskSpec(_COMPONENT, mount_point='/mountpoint')
+    disk_spec.disk_type = aws_disk.GP2
+    disk_spec.disk_size = 50
+    disk_spec.create_with_vm = True
+    self.aws_vm.create_disk_strategy = (
+        aws_disk_strategies.GetCreateDiskStrategy(self.aws_vm, disk_spec, 1)
+    )
+
+    actual = json.loads(aws_virtual_machine.GetBlockDeviceMap(self.aws_vm))
+
+    self.assertEqual(
+        actual,
+        [
+            {
+                'DeviceName': '/dev/sda1',
+                'Ebs': {
+                    'SnapshotId': 'snap-826344d5',
+                    'DeleteOnTermination': True,
+                    'VolumeType': 'gp2',
+                    'VolumeSize': 8,
+                    'Encrypted': True,
+                },
+            },
+            {
+                'DeviceName': '/dev/xvdaa',
+                'Ebs': {
+                    'VolumeType': 'gp2',
+                    'VolumeSize': 50,
+                    'DeleteOnTermination': True,
+                    'Encrypted': True,
+                },
+            },
+        ],
+    )
 
 
 class AwsGetRootBlockDeviceSpecForImageTestCase(

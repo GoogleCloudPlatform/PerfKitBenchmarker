@@ -33,6 +33,7 @@ from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.configs import option_decoders
+from perfkitbenchmarker.providers.aws import flags as aws_flags
 from perfkitbenchmarker.providers.aws import util
 
 
@@ -535,6 +536,7 @@ class AwsDisk(disk.BaseDisk):
     self.iops = disk_spec.provisioned_iops
     self.throughput = disk_spec.provisioned_throughput
     self.id = None
+    self.encrypted: bool | None = None
     self.zone = zone
     self.region = util.GetRegionFromZone(zone)
     self.device_letter = None
@@ -597,6 +599,8 @@ class AwsDisk(disk.BaseDisk):
       create_cmd.append('--throughput=%s' % self.throughput)
     if self.spec.snapshot_id:
       create_cmd.append('--snapshot-id=%s' % self.spec.snapshot_id)
+    if aws_flags.AWS_DISK_ENCRYPTION.value:
+      create_cmd.append('--encrypted')
     try:
       self.create_disk_start_time = time.time()
       stdout, _, _ = vm_util.IssueCommand(create_cmd)
@@ -609,6 +613,8 @@ class AwsDisk(disk.BaseDisk):
 
     response = json.loads(stdout)
     self.id = response['VolumeId']
+    if 'Encrypted' in response:
+      self.encrypted = bool(response['Encrypted'])
     self._WaitUntilAvailable()
     self.create_disk_end_time = time.time()
     util.AddDefaultTags(self.id, self.region)
@@ -648,6 +654,8 @@ class AwsDisk(disk.BaseDisk):
     assert len(volumes) < 2, 'Too many volumes.'
     if not volumes:
       return False
+    if 'Encrypted' in volumes[0]:
+      self.encrypted = bool(volumes[0]['Encrypted'])
     status = volumes[0]['State']
     return status
 
@@ -694,7 +702,8 @@ class AwsDisk(disk.BaseDisk):
 
     stdout, _ = util.IssueRetryableCommand(describe_cmd)
     response = json.loads(stdout)
-    status = response['Volumes'][0]['Attachments'][0]['State']
+    volume = response['Volumes'][0]
+    status = volume['Attachments'][0]['State']
     if status.lower() != 'attached':
       logging.info(
           'Disk (id:%s) attaching to VM (id:%s) has status %s.',
@@ -704,8 +713,10 @@ class AwsDisk(disk.BaseDisk):
       )
 
       raise AwsStateRetryableError()
-    volume_id = response['Volumes'][0]['Attachments'][0]['VolumeId']
-    device_name = response['Volumes'][0]['Attachments'][0]['Device']
+    if 'Encrypted' in volume:
+      self.encrypted = bool(volume['Encrypted'])
+    volume_id = volume['Attachments'][0]['VolumeId']
+    device_name = volume['Attachments'][0]['Device']
     return volume_id, device_name
 
   @classmethod
@@ -773,7 +784,9 @@ class AwsDisk(disk.BaseDisk):
     vm_util.IssueCommand(attach_cmd, raise_on_failure=False)
     self.attach_end_time = time.time()
     volume_id, device_name = self._WaitForAttachedState()
-    vm.LogDeviceByName(device_name, volume_id, device_name)
+    vm.LogDeviceByName(
+        device_name, volume_id, device_name, encrypted=self.encrypted
+    )
     if self.disk_spec_id:
       vm.LogDeviceByDiskSpecId(self.disk_spec_id, device_name)
 
