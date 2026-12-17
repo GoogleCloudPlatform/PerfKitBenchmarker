@@ -40,6 +40,7 @@ FLAGS = flags.FLAGS
 
 DISABLE_HA = 'Disabled'
 ENABLE_HA = 'ZoneRedundant'
+ENABLE_ZONAL_RESILIENCY = 'Enabled'
 
 DEFAULT_MYSQL_VERSION = '8.4'
 DEFAULT_POSTGRES_VERSION = '18'
@@ -119,7 +120,16 @@ class AzureFlexibleServer(azure_relational_db.AzureRelationalDb):
 
   def _Create(self) -> None:
     """Creates the Azure database instance."""
-    ha_flag = ENABLE_HA if self.spec.high_availability else DISABLE_HA
+    if self.spec.engine == sql_engine_utils.FLEXIBLE_SERVER_POSTGRES:
+      ha_value = (
+          ENABLE_ZONAL_RESILIENCY
+          if self.spec.high_availability
+          else DISABLE_HA
+      )
+      ha_args = ['--zonal-resiliency', ha_value]
+    else:
+      ha_value = ENABLE_HA if self.spec.high_availability else DISABLE_HA
+      ha_args = ['--high-availability', ha_value]
     # Consider adding --zone and maybe --standby-zone for parity with GCP.
     cmd = [
         azure.AZURE_PATH,
@@ -132,8 +142,7 @@ class AzureFlexibleServer(azure_relational_db.AzureRelationalDb):
         self.instance_id,
         '--location',
         self.region,
-        '--high-availability',
-        ha_flag,
+        *ha_args,
         '--admin-user',
         self.spec.database_username,
         '--admin-password',

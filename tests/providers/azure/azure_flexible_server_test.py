@@ -163,13 +163,19 @@ class AzureFlexibleServerCreateTestCase(pkb_common_test_case.PkbCommonTestCase):
     )
     self.mock_command.return_value = (None, '', None)
 
-  def testCreatePostgres(self):
+  def _CreateFlexibleServer(
+      self,
+      engine: str,
+      engine_version: str,
+      high_availability: bool = False,
+  ):
     yaml_spec = inspect.cleandoc(f"""
         sysbench:
           relational_db:
             cloud: {provider_info.AZURE}
-            engine: {sql_engine_utils.FLEXIBLE_SERVER_POSTGRES}
-            engine_version: '13'
+            engine: {engine}
+            engine_version: '{engine_version}'
+            high_availability: {str(high_availability).lower()}
             db_tier: GeneralPurpose
             db_spec:
               {provider_info.AZURE}:
@@ -188,52 +194,54 @@ class AzureFlexibleServerCreateTestCase(pkb_common_test_case.PkbCommonTestCase):
         yaml_spec, 'sysbench'
     )
     bm_spec.ConstructRelationalDb()
-
     bm_spec.relational_db._Create()  # pyrefly: ignore[missing-attribute]
-    metadata = bm_spec.relational_db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
-
     cmd = ' '.join(self.mock_command.call_args[0][0])
+    metadata = bm_spec.relational_db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
+    return cmd, metadata
+
+  def testCreatePostgres(self):
+    cmd, metadata = self._CreateFlexibleServer(
+        sql_engine_utils.FLEXIBLE_SERVER_POSTGRES, '13'
+    )
     with self.subTest(name='StorageType'):
       self.assertIn('--storage-type Premium_LRS', cmd)
     with self.subTest(name='Iops'):
       self.assertIn('--iops 1000', cmd)
+    with self.subTest(name='ZonalResiliency'):
+      self.assertIn('--zonal-resiliency Disabled', cmd)
+      self.assertNotIn('--high-availability', cmd)
     with self.subTest(name='Metadata'):
       self.assertEqual(metadata['disk_type'], 'Premium_LRS')
 
   def testCreateMysql(self):
-    yaml_spec = inspect.cleandoc(f"""
-        sysbench:
-          relational_db:
-            cloud: {provider_info.AZURE}
-            engine: {sql_engine_utils.FLEXIBLE_SERVER_MYSQL}
-            engine_version: '8.0'
-            db_tier: GeneralPurpose
-            db_spec:
-              {provider_info.AZURE}:
-                machine_type: Standard_D2ds_v4
-                zone: eastus
-            db_disk_spec:
-              {provider_info.AZURE}:
-                disk_size: 128
-                provisioned_iops: 1000
-            vm_groups:
-              clients:
-                vm_spec: *default_dual_core
-                disk_spec: *default_500_gb
-    """)
-    bm_spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
-        yaml_spec, 'sysbench'
+    cmd, metadata = self._CreateFlexibleServer(
+        sql_engine_utils.FLEXIBLE_SERVER_MYSQL, '8.0'
     )
-    bm_spec.ConstructRelationalDb()
-
-    bm_spec.relational_db._Create()  # pyrefly: ignore[missing-attribute]
-    metadata = bm_spec.relational_db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
-
-    cmd = ' '.join(self.mock_command.call_args[0][0])
     with self.subTest(name='AutoScaleIops'):
       self.assertIn('--auto-scale-iops Disabled', cmd)
+    with self.subTest(name='HighAvailability'):
+      self.assertIn('--high-availability Disabled', cmd)
+      self.assertNotIn('--zonal-resiliency', cmd)
     with self.subTest(name='Metadata'):
       self.assertEqual(metadata['autoscale_iops'], 'Disabled')
+
+  def testCreateHighAvailabilityFlags(self):
+    with self.subTest(name='Postgres'):
+      cmd, _ = self._CreateFlexibleServer(
+          sql_engine_utils.FLEXIBLE_SERVER_POSTGRES,
+          '18',
+          high_availability=True,
+      )
+      self.assertIn('--zonal-resiliency Enabled', cmd)
+      self.assertNotIn('--high-availability', cmd)
+    with self.subTest(name='Mysql'):
+      cmd, _ = self._CreateFlexibleServer(
+          sql_engine_utils.FLEXIBLE_SERVER_MYSQL,
+          '8.4',
+          high_availability=True,
+      )
+      self.assertIn('--high-availability ZoneRedundant', cmd)
+      self.assertNotIn('--zonal-resiliency', cmd)
 
   def testConstructMysqlWithThroughputRaises(self):
     yaml_spec = inspect.cleandoc(f"""
