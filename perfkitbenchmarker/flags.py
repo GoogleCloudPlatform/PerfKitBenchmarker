@@ -156,6 +156,11 @@ FREEZE_PATH = flags.DEFINE_string(
 COLLECT_LSMEM = flags.DEFINE_bool(
     'collect_lsmem', False, 'Whether to collect lsmem size.'
 )
+COLLECT_IOMEM = flags.DEFINE_bool(
+    'collect_iomem',
+    False,
+    'Whether to collect /proc/iomem System RAM size.',
+)
 COLLECT_MEMINFO = flags.DEFINE_bool(
     'collect_meminfo', False, 'Whether to collect /proc/meminfo stats.'
 )

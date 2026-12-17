@@ -586,6 +586,295 @@ class TestMiscFunctions(
     self.assertSampleListsEqualUpToTimestamp([expected_sample], samples)
     vm.RemoteCommand.assert_called_with('lsmem -b -J -o SIZE')
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='x86_with_pci_hole_and_children',
+          iomem_output=textwrap.dedent("""\
+              00000000-00000fff : Reserved
+              00001000-0009ffff : System RAM
+              000a0000-000bffff : PCI Bus 0000:00
+              000f0000-000fffff : System ROM
+              00100000-bff7bfff : System RAM
+                01000000-026b4fff : Kernel code
+                026b5000-034a0fff : Kernel rodata
+                03600000-03b5ffff : Kernel data
+              bff7c000-bfffffff : Reserved
+              c0000000-ffffffff : PCI Bus 0000:00
+              100000000-fffffffff : System RAM
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=(
+                  (0x0009FFFF - 0x00001000 + 1)
+                  + (0xBFF7BFFF - 0x00100000 + 1)
+                  + (0xFFFFFFFFF - 0x100000000 + 1)
+              ),
+          ),
+      ),
+      dict(
+          testcase_name='high_reserved_carveout',
+          iomem_output=textwrap.dedent("""\
+              00000000-00000fff : Reserved
+              00001000-0009ffff : System RAM
+              00100000-bc100fff : System RAM
+              bc101000-bc102fff : ACPI Tables
+              100000000-235ffffff : System RAM
+              236000000-23fffffff : Reserved
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=(
+                  (0x0009FFFF - 0x00001000 + 1)
+                  + (0xBC100FFF - 0x00100000 + 1)
+                  + (0x235FFFFFF - 0x100000000 + 1)
+              ),
+          ),
+      ),
+      dict(
+          testcase_name='indented_virtio_mem_under_parent',
+          iomem_output=textwrap.dedent("""\
+              00100000-7fffffff : System RAM
+                01000000-026b4fff : Kernel code
+              100000000-2ffffffff : virtio0
+                100000000-17fffffff : System RAM (virtio_mem)
+                  100000000-1000fffff : Kernel data
+                180000000-1ffffffff : System RAM (virtio_mem)
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=(
+                  (0x7FFFFFFF - 0x00100000 + 1)
+                  + (0x17FFFFFFF - 0x100000000 + 1)
+                  + (0x1FFFFFFFF - 0x180000000 + 1)
+              ),
+              driver_managed_or_nested_bytes=(
+                  (0x17FFFFFFF - 0x100000000 + 1)
+                  + (0x1FFFFFFFF - 0x180000000 + 1)
+              ),
+              driver_managed_or_nested_labels=('System RAM (virtio_mem)',),
+          ),
+      ),
+      dict(
+          testcase_name='nested_dax_kmem_under_cxl_window',
+          iomem_output=textwrap.dedent("""\
+              00100000-7fffffff : System RAM
+              2000000000-2fffffffff : CXL Window 0
+                2000000000-2fffffffff : dax0.0
+                  2000000000-2fffffffff : System RAM (kmem)
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=(
+                  (0x7FFFFFFF - 0x00100000 + 1)
+                  + (0x2FFFFFFFFF - 0x2000000000 + 1)
+              ),
+              driver_managed_or_nested_bytes=0x2FFFFFFFFF - 0x2000000000 + 1,
+              driver_managed_or_nested_labels=('System RAM (kmem)',),
+          ),
+      ),
+      dict(
+          testcase_name='indented_system_ram_under_cxl_window',
+          iomem_output=textwrap.dedent("""\
+              00100000-7fffffff : System RAM
+              2000000000-2fffffffff : CXL Window 0
+                2000000000-27ffffffff : System RAM
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=(
+                  (0x7FFFFFFF - 0x00100000 + 1)
+                  + (0x27FFFFFFFF - 0x2000000000 + 1)
+              ),
+              driver_managed_or_nested_bytes=0x27FFFFFFFF - 0x2000000000 + 1,
+              driver_managed_or_nested_labels=('System RAM',),
+          ),
+      ),
+      dict(
+          testcase_name='nested_child_under_system_ram_not_double_counted',
+          iomem_output=textwrap.dedent("""\
+              00100000-7fffffff : System RAM
+                10000000-1fffffff : System RAM (nested)
+                20000000-2fffffff : System RAM
+          """),
+          expected=pkb._IomemSystemRam(
+              total_bytes=0x7FFFFFFF - 0x00100000 + 1,
+          ),
+      ),
+      dict(
+          testcase_name='unprivileged_zeroed_ranges_ignored',
+          iomem_output=textwrap.dedent("""\
+              00000000-00000000 : System RAM
+                00000000-00000000 : Kernel code
+              00000000-00000000 : virtio0
+                00000000-00000000 : System RAM (virtio_mem)
+          """),
+          expected=pkb._IomemSystemRam(total_bytes=0),
+      ),
+  )
+  def testParseIomemSystemRam(
+      self, iomem_output: str, expected: pkb._IomemSystemRam
+  ):
+    self.assertEqual(expected, pkb._ParseIomemSystemRam(iomem_output))
+
+  def testCollectIomemHandlerDefault(self):
+    # Must set --collect_iomem to collect samples.
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    self.assertEmpty(samples)
+    vm.RemoteCommand.assert_not_called()
+
+  @flagsaver.flagsaver(collect_iomem=True)
+  def testCollectIomemHandlerIgnoreWindows(self):
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    vm.OS_TYPE = 'windows2019_desktop'
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    self.assertEmpty(samples)
+    vm.RemoteCommand.assert_not_called()
+
+  @flagsaver.flagsaver(collect_iomem=True)
+  def testCollectIomemHandler(self):
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    vm.RemoteCommand.return_value = (
+        (
+            '00100000-bfffffff : System RAM\n'
+            'c0000000-ffffffff : PCI Bus 0000:00\n'
+            '100000000-fffffffff : System RAM\n'
+        ),
+        '',
+    )
+    vm.name = 'pkb-1234-0'
+    vm.OS_TYPE = 'ubuntu2404'
+    vm.machine_type = 'c4d-highmem-8'
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    expected_metadata = {
+        'iomem_machine_type': 'c4d-highmem-8',
+        'iomem_os_type': 'ubuntu2404',
+        'iomem_vmname': 'pkb-1234-0',
+    }
+    expected_sample = sample.Sample(
+        'iomem_system_ram_size',
+        (0xBFFFFFFF - 0x00100000 + 1) + (0xFFFFFFFFF - 0x100000000 + 1),
+        'bytes',
+        expected_metadata,
+    )
+    self.assertSampleListsEqualUpToTimestamp([expected_sample], samples)
+    vm.RemoteCommand.assert_called_with('sudo cat /proc/iomem')
+
+  @flagsaver.flagsaver(collect_iomem=True)
+  def testCollectIomemHandlerDetectsDriverManagedAndWarns(self):
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    vm.RemoteCommand.return_value = (
+        (
+            '00100000-7fffffff : System RAM\n'
+            '100000000-2ffffffff : virtio0\n'
+            '  100000000-17fffffff : System RAM (virtio_mem)\n'
+        ),
+        '',
+    )
+    vm.name = 'pkb-1234-0'
+    vm.OS_TYPE = 'ubuntu2404'
+    vm.machine_type = 'n2-standard-8'
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    with self.assertLogs(level='WARNING') as log_context:
+      pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    virtio_bytes = 0x17FFFFFFF - 0x100000000 + 1
+    expected_metadata = {
+        'iomem_machine_type': 'n2-standard-8',
+        'iomem_os_type': 'ubuntu2404',
+        'iomem_vmname': 'pkb-1234-0',
+        'driver_managed_or_nested_ram_bytes': virtio_bytes,
+        'driver_managed_or_nested_ram_labels': 'System RAM (virtio_mem)',
+    }
+    expected_sample = sample.Sample(
+        'iomem_system_ram_size',
+        (0x7FFFFFFF - 0x00100000 + 1) + virtio_bytes,
+        'bytes',
+        expected_metadata,
+    )
+    self.assertSampleListsEqualUpToTimestamp([expected_sample], samples)
+    self.assertIn(
+        'Detected indented or driver-managed System RAM in /proc/iomem',
+        '\n'.join(log_context.output),
+    )
+
+  @flagsaver.flagsaver(collect_iomem=True)
+  def testCollectIomemHandlerUnprivilegedLogsWarning(self):
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    vm.RemoteCommand.return_value = ('00000000-00000000 : System RAM\n', '')
+    vm.name = 'pkb-1234-0'
+    vm.OS_TYPE = 'ubuntu2404'
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    with self.assertLogs(level='WARNING') as log_context:
+      pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    self.assertEmpty(samples)
+    self.assertIn(
+        'Could not parse System RAM from /proc/iomem',
+        '\n'.join(log_context.output),
+    )
+
+  @flagsaver.flagsaver(collect_iomem=True)
+  def testCollectIomemHandlerRemoteCommandErrorLogsWarning(self):
+    vm = mock.create_autospec(
+        linux_virtual_machine.BaseLinuxVirtualMachine, instance=True
+    )
+    vm.RemoteCommand.side_effect = errors.VirtualMachine.RemoteCommandError(
+        'sudo failed'
+    )
+    vm.name = 'pkb-1234-0'
+    vm.OS_TYPE = 'ubuntu2404'
+    benchmark_spec = mock.create_autospec(
+        pkb.bm_spec.BenchmarkSpec, instance=True
+    )
+    benchmark_spec.vms = [vm]
+    samples = []
+
+    with self.assertLogs(level='WARNING') as log_context:
+      pkb._CollectIomemHandler(None, benchmark_spec, samples)
+
+    self.assertEmpty(samples)
+    self.assertIn(
+        'Failed to read /proc/iomem',
+        '\n'.join(log_context.output),
+    )
+
 
 class TestRunBenchmarks(pkb_common_test_case.PkbCommonTestCase):
 

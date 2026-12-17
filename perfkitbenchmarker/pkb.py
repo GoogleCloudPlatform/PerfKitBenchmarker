@@ -58,6 +58,7 @@ all: PerfKitBenchmarker will run all of the above stages (provision,
 import collections
 from collections.abc import Mapping
 import copy
+import dataclasses
 import itertools
 import json
 import logging
@@ -2030,6 +2031,185 @@ def _CollectLsmemHandler(
   ]
 
   samples.extend(background_tasks.RunThreaded(CollectLsmem, linux_vms))
+
+
+_IOMEM_COMMAND = 'sudo cat /proc/iomem'
+# _IOMEM_LINE_RE matches `/proc/iomem` lines formatted as
+# `<indent><start>-<end> : <name>`, where `indent` is two spaces per resource
+# tree depth level and `start`-`end` is an inclusive hex address range. Named
+# groups: `indent` (depth), `start`/`end` (hex bounds), and `name` (non-greedy
+# label after the first colon so trailing whitespace is stripped while colons
+# inside names like "PCI Bus 0000:00" are preserved).
+#
+# _IOMEM_SYSTEM_RAM_NAME_RE matches "System RAM" (driver=None) and
+# driver-managed "System RAM (<driver>)" entries (capturing `driver`).
+#
+# Example:
+#   00100000-bff7bfff : System RAM
+#     # indent='', start='00100000', end='bff7bfff', name='System RAM' -> match
+#     01000000-026b4fff : Kernel code
+#       # indent='  ' (> parent System RAM depth) -> skipped
+#   1000000000-1fffffffff : virtio0
+#     1000000000-107fffffff : System RAM (virtio_mem)
+#       # indent='  ', name='System RAM (virtio_mem)' -> driver='virtio_mem'
+_IOMEM_LINE_RE = re.compile(
+    r'^(?P<indent> *)(?P<start>[0-9a-fA-F]+)-(?P<end>[0-9a-fA-F]+)\s*:\s*'
+    r'(?P<name>.*?)\s*$'
+)
+_IOMEM_SYSTEM_RAM_NAME_RE = re.compile(
+    r'^System RAM(?:\s+\((?P<driver>[^)]+)\))?$'
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _IomemSystemRam:
+  """Parsed `/proc/iomem` System RAM summary.
+
+  Attributes:
+    total_bytes: Total System RAM in bytes across top-level and non-overlapping
+      nested or driver-managed `System RAM` entries.
+    driver_managed_or_nested_bytes: Subset of `total_bytes` from indented or
+      driver-managed `System RAM` entries (such as `System RAM (virtio_mem)`
+      under `virtio0` or `System RAM (kmem)` under `dax0.0`).
+    driver_managed_or_nested_labels: Sorted unique resource labels of detected
+      indented or driver-managed `System RAM` entries.
+  """
+
+  total_bytes: int
+  driver_managed_or_nested_bytes: int = 0
+  driver_managed_or_nested_labels: tuple[str, ...] = ()
+
+
+def _ParseIomemSystemRam(iomem_output: str) -> _IomemSystemRam:
+  """Parses System RAM ranges from `/proc/iomem` output.
+
+  Walks `/proc/iomem` by indentation depth (`r_show` indents child resources by
+  two spaces per level) to sum top-level `System RAM` ranges as well as
+  indented or driver-managed `System RAM` / `System RAM (...)` entries under
+  non-RAM parents (such as `virtio0` or `CXL Window 0` / `dax0.0`), while
+  skipping children nested inside an already-counted `System RAM` range so
+  kernel reservations are never double-counted. Unprivileged
+  `00000000-00000000` entries are ignored.
+
+  Args:
+    iomem_output: Raw contents of `/proc/iomem` read with `CAP_SYS_ADMIN`.
+
+  Returns:
+    An `_IomemSystemRam` summary with total bytes and any detected indented or
+    driver-managed System RAM bytes and labels.
+  """
+  total_bytes = 0
+  driver_managed_or_nested_bytes = 0
+  driver_managed_or_nested_labels: set[str] = set()
+  counted_ram_indent: int | None = None
+
+  for line in iomem_output.splitlines():
+    line_match = _IOMEM_LINE_RE.match(line)
+    if not line_match:
+      continue
+    indent = len(line_match.group('indent'))
+    if counted_ram_indent is not None:
+      if indent > counted_ram_indent:
+        continue
+      counted_ram_indent = None
+
+    name = line_match.group('name')
+    name_match = _IOMEM_SYSTEM_RAM_NAME_RE.match(name)
+    if not name_match:
+      continue
+
+    counted_ram_indent = indent
+    start_addr = int(line_match.group('start'), 16)
+    end_addr = int(line_match.group('end'), 16)
+    if end_addr <= start_addr:
+      continue
+
+    range_bytes = end_addr - start_addr + 1
+    total_bytes += range_bytes
+    if indent > 0 or name_match.group('driver') is not None:
+      driver_managed_or_nested_bytes += range_bytes
+      driver_managed_or_nested_labels.add(name)
+
+  return _IomemSystemRam(
+      total_bytes=total_bytes,
+      driver_managed_or_nested_bytes=driver_managed_or_nested_bytes,
+      driver_managed_or_nested_labels=tuple(
+          sorted(driver_managed_or_nested_labels)
+      ),
+  )
+
+
+@events.benchmark_samples_created.connect
+def _CollectIomemHandler(
+    unused_sender,
+    benchmark_spec: bm_spec.BenchmarkSpec,
+    samples: List[sample.Sample],
+) -> None:
+  """Optionally creates /proc/iomem samples of VM System RAM size.
+
+  If the flag --collect_iomem is set, this function appends a sample.Sample of
+  total System RAM bytes parsed from `/proc/iomem` for each Linux VM.
+
+  Parameter names cannot be changed as the method is called by events.send with
+  keyword arguments.
+
+  Args:
+    benchmark_spec: The benchmark spec.
+    samples: Generated samples that can be appended to.
+  """
+  if not pkb_flags.COLLECT_IOMEM.value:
+    return
+
+  def CollectIomem(
+      vm: virtual_machine.BaseVirtualMachine,
+  ) -> sample.Sample | None:
+    try:
+      iomem_output, _ = vm.RemoteCommand(_IOMEM_COMMAND)
+    except errors.VirtualMachine.RemoteCommandError as e:
+      logging.warning('Failed to read /proc/iomem on %s: %s', vm.name, e)
+      return None
+    iomem_ram = _ParseIomemSystemRam(iomem_output)
+    if iomem_ram.total_bytes <= 0:
+      logging.warning(
+          'Could not parse System RAM from /proc/iomem on %s: %s',
+          vm.name,
+          iomem_output,
+      )
+      return None
+    metadata = {
+        'iomem_vmname': vm.name,
+        'iomem_machine_type': vm.machine_type,
+        'iomem_os_type': vm.OS_TYPE,  # pyrefly: ignore[missing-argument]
+    }
+    if iomem_ram.driver_managed_or_nested_bytes > 0:
+      logging.warning(
+          'Detected indented or driver-managed System RAM in /proc/iomem '
+          'on %s (%d bytes, labels=%s): %s',
+          vm.name,
+          iomem_ram.driver_managed_or_nested_bytes,
+          ', '.join(iomem_ram.driver_managed_or_nested_labels),
+          iomem_output,
+      )
+      metadata['driver_managed_or_nested_ram_bytes'] = (
+          iomem_ram.driver_managed_or_nested_bytes
+      )
+      metadata['driver_managed_or_nested_ram_labels'] = ','.join(
+          label.replace('|', '')
+          for label in iomem_ram.driver_managed_or_nested_labels
+      )
+    return sample.Sample(
+        'iomem_system_ram_size',
+        iomem_ram.total_bytes,
+        'bytes',
+        metadata,
+    )
+
+  linux_vms = [
+      vm for vm in benchmark_spec.vms if vm.OS_TYPE in os_types.LINUX_OS_TYPES  # pyrefly: ignore[missing-argument]
+  ]
+
+  iomem_samples = background_tasks.RunThreaded(CollectIomem, linux_vms)
+  samples.extend(s for s in iomem_samples if s is not None)
 
 
 def CaptureVMLogs(

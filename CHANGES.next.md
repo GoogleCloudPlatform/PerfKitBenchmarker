@@ -316,6 +316,8 @@
 -   Add a `spanner_omni_cluster` resource for running Spanner Omni on Kubernetes
     (GKE provider).
 -   Add neper_benchmark for testing highly concurrent networking workloads.
+-   Add ability to collect System RAM size from `/proc/iomem` with
+    `--collect_iomem`.
 
 ### Enhancements:
 
