@@ -21,13 +21,14 @@ index to fully cover the table.
 
 """
 
-import logging
 import time
 from typing import Any
 from absl import flags
 from perfkitbenchmarker import benchmark_spec as bm_spec
 from perfkitbenchmarker import configs
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import sample
+from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.resources.edw import edw_service
 
 
@@ -73,51 +74,51 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   edw_service_instance.GetClientInterface().Prepare('edw_common')
 
 
-def _MeasureBuildingTime(
-    client_interface: edw_service.EdwService,
-    results: list[sample.Sample],
-    base_metadata: dict[str, Any],
+def WaitForIndexCompletion(
+    service: edw_service.EdwService,
     search_table: str,
     index_name: str,
     timeout: int = 1200,
-) -> None:
-  """Measures the time it takes for the index to be fully built(reaching 100% coverage).
+    poll_interval: int = 1,
+) -> tuple[float, dict[str, Any]]:
+  """Polls until the search index reaches 100% coverage.
 
   Args:
-    client_interface: The EDW client interface.
-    results: The list of samples to append to.
-    base_metadata: The base metadata retrieved from edw service.
+    service: The EDW service hosting the indexed table.
     search_table: The name of the table containing the index.
     index_name: The name of the index to monitor.
-    timeout: The maximum time(in seconds) to wait for the index to be fully
-      built.
+    timeout: Maximum time in seconds to wait for 100% coverage.
+    poll_interval: Interval in seconds between completion checks.
+
+  Returns:
+    A tuple of (elapsed_seconds, final_query_metadata).
+
+  Raises:
+    vm_util.TimeoutExceededRetryError: If coverage does not reach 100% within
+      timeout.
   """
   start_time = time.time()
-  while True:
-    (percentage, metadata) = (
-        client_interface.GetSearchIndexCompletionPercentage(
-            search_table, index_name
-        )
+
+  @vm_util.Retry(
+      poll_interval=poll_interval,
+      max_retries=-1,
+      timeout=timeout,
+      fuzz=0,
+      retryable_exceptions=(errors.Resource.RetryableGetError,),
+  )
+  def _PollIndexComplete() -> dict[str, Any]:
+    percentage, metadata = service.GetSearchIndexCompletionPercentage(
+        search_table, index_name
     )
-    time_elapsed = time.time() - start_time
-    if percentage == 100:
-      final_metadata = base_metadata.copy()
-      final_metadata.update(metadata)
-      results.append(
-          sample.Sample(
-              'search_index_available_time',
-              time_elapsed,
-              'seconds',
-              final_metadata,
-          )
+    if percentage != 100:
+      raise errors.Resource.RetryableGetError(
+          f'Search index {index_name} on {search_table} is at'
+          f' {percentage}% coverage.'
       )
-      break
-    if time_elapsed > timeout:
-      logging.error('Timed out waiting for index to fully cover the table.')
-      # TODO: b/435032278 - find a way to stop the benchmark in case of timeout
-      break
-    else:
-      time.sleep(1)
+    return metadata
+
+  metadata = _PollIndexComplete()
+  return time.time() - start_time, metadata
 
 
 def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
@@ -130,8 +131,6 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
   Returns:
     A list of sample.Sample objects.
   """
-  results: list[sample.Sample] = []
-
   edw_service_instance = benchmark_spec.edw_service
   base_metadata: dict[str, Any] = edw_service_instance.GetMetadata()
   search_table: str = edw_service.EDW_SEARCH_TABLE_NAME.value
@@ -142,11 +141,19 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
 
   edw_service_instance.CreateSearchIndex(search_table, index_name)
 
-  _MeasureBuildingTime(
-      edw_service_instance, results, base_metadata, search_table, index_name
+  time_elapsed, metadata = WaitForIndexCompletion(
+      edw_service_instance, search_table, index_name
   )
-
-  return results
+  final_metadata = base_metadata.copy()
+  final_metadata.update(metadata)
+  return [
+      sample.Sample(
+          'search_index_available_time',
+          time_elapsed,
+          'seconds',
+          final_metadata,
+      )
+  ]
 
 
 def Cleanup(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
