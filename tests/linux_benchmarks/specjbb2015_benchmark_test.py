@@ -58,13 +58,11 @@ class Specjbb2015BenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
 
   @parameterized.named_parameters(
       dict(
-          testcase_name='backend_default',
+          testcase_name='backend_default_omits_xmn',
           mode=specjbb2015_benchmark.BACKEND_MODE,
           gc_type=specjbb2015_benchmark.GC_TYPE_DEFAULT,
           always_pretouch=False,
-          expected=(
-              '-XX:ParallelGCThreads=16 -Xms49152m -Xmx49152m -Xmn46202m'
-          ),
+          expected='-XX:ParallelGCThreads=16 -Xms49152m -Xmx49152m',
       ),
       dict(
           testcase_name='backend_parallel_pretouch',
@@ -97,11 +95,11 @@ class Specjbb2015BenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
           ),
       ),
       dict(
-          testcase_name='composite_default',
+          testcase_name='composite_default_omits_xmn',
           mode=specjbb2015_benchmark.COMPOSITE_MODE,
           gc_type=specjbb2015_benchmark.GC_TYPE_DEFAULT,
           always_pretouch=False,
-          expected='-Xms52428m -Xmx52428m -Xmn49282m',
+          expected='-Xms52428m -Xmx52428m',
       ),
       dict(
           testcase_name='composite_g1_pretouch',
@@ -160,7 +158,7 @@ class Specjbb2015BenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
           specjbb2015_benchmark._JVMArgs(
               vm, specjbb2015_benchmark.BACKEND_MODE
           ),
-          '-XX:ParallelGCThreads=16 -Xms49152m -Xmx49152m -Xmn46202m'
+          '-XX:ParallelGCThreads=16 -Xms49152m -Xmx49152m'
           ' -XX:+UseLargePages',
       )
 

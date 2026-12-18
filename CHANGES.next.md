@@ -142,6 +142,10 @@
 -   Removed `--gcp_dataproc_tier` flag and `dataproc_tier` metadata; Dataproc
     cluster creation now passes `--engine` (mapped from `--gcp_dataproc_engine`)
     instead of the deprecated `--tier` flag.
+-   `specjbb2015`: `--specjbb_gc_type=default` no longer passes `-Xmn`, so G1
+    sizes the backend young generation itself. This lowers `critical_jOPS`
+    run-to-run variation but shifts its baseline down by about 4%. Only
+    `--specjbb_gc_type=parallel` still sets `-Xmn`.
 
 ### New features:
 

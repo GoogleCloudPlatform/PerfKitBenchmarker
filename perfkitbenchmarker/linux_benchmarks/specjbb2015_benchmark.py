@@ -66,7 +66,7 @@ MULTIJVM_MODE = 'MultiJVM'
 COMPOSITE_MODE = 'COMPOSITE'
 MULTICONTROLLER_MODE = 'multicontroller'
 TXINJECTOR_MODE = 'txinjector'
-NEW_MAX_RATIO = 0.94  # Taken from customer script
+NEW_MAX_RATIO = 0.94  # Taken from customer script for Java 8 ParallelGC
 GC_TYPE_DEFAULT = 'default'
 GC_TYPE_PARALLEL = 'parallel'
 GC_TYPE_G1 = 'g1'
@@ -168,10 +168,10 @@ _SPECJBB_GC_TYPE = flags.DEFINE_enum(
     GC_TYPE_DEFAULT,
     list(_GC_TYPES),
     'Garbage collector for SPECjbb2015 backend and composite JVMs. "default"'
-    ' preserves existing JVM arguments (JDK default GC with -Xmn). "parallel"'
-    ' selects -XX:+UseParallelGC with -Xmn; "g1" selects -XX:+UseG1GC without'
-    ' -Xmn for adaptive young-generation sizing; "zgc" selects Generational ZGC'
-    ' (-XX:+UseZGC -XX:+ZGenerational) without -Xmn.',
+    ' uses the JDK default GC (G1 on OpenJDK 21) with adaptive generation'
+    ' sizing. "parallel" selects -XX:+UseParallelGC with a fixed -Xmn; "g1"'
+    ' selects -XX:+UseG1GC; "zgc" selects Generational ZGC'
+    ' (-XX:+UseZGC -XX:+ZGenerational). Only "parallel" sets -Xmn.',
 )
 _SPECJBB_ALWAYS_PRETOUCH = flags.DEFINE_bool(
     'specjbb_always_pretouch',
@@ -259,12 +259,13 @@ def _JVMArgs(vm, mode):
   if gc_flag:
     args.append(gc_flag)
 
-  # Determine max/new heap arguments. Fixed -Xmn is used for default and
-  # ParallelGC; G1GC and ZGC omit -Xmn so they size generations adaptively.
+  # Fixed -Xmn is only used with ParallelGC. G1 (the JDK default) and ZGC
+  # size generations adaptively, and pinning the young generation stops G1
+  # from meeting its pause-time goal.
   max_heap_mb = _MaxHeapMB(vm, mode)
   args.append(f'-Xms{max_heap_mb}m')
   args.append(f'-Xmx{max_heap_mb}m')
-  if gc_type in (GC_TYPE_DEFAULT, GC_TYPE_PARALLEL):
+  if gc_type == GC_TYPE_PARALLEL:
     args.append(f'-Xmn{int(max_heap_mb * NEW_MAX_RATIO)}m')
 
   if _SPECJBB_ALWAYS_PRETOUCH.value:
