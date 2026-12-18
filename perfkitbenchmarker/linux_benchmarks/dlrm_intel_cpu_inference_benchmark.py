@@ -15,18 +15,21 @@
 
 This benchmark measures the MLPerf inference performance of the CPU.
 """
+import math
 from typing import Any, Dict
 from absl import flags
 from perfkitbenchmarker import benchmark_spec
 from perfkitbenchmarker import configs
 from perfkitbenchmarker import data
+from perfkitbenchmarker import errors
 from perfkitbenchmarker.linux_packages import dlrm
 
 FLAGS = flags.FLAGS
 
-_BENCHMARK_SCENARIO = flags.DEFINE_string(
+_BENCHMARK_SCENARIO = flags.DEFINE_enum(
     'dlrm_intel_cpu_benchmark_scenario',
     'offline',
+    ['offline', 'server'],
     'The benchmark scenario to run. The default value is offline. The other'
     ' option is server.',
 )
@@ -35,6 +38,14 @@ _SERVER_TARGET_QPS = flags.DEFINE_float(
     'dlrm_intel_cpu_server_target_qps',
     9750.0,
     'The Target QPS for the server scenario. The default value is 9750.0.',
+    lower_bound=1.0,
+)
+_OFFLINE_TARGET_QPS = flags.DEFINE_float(
+    'dlrm_intel_cpu_offline_target_qps',
+    16000.0,
+    'Target QPS for the offline scenario. Defaults to 16000.0 in PKB '
+    '(overriding the upstream MLPerf user_default.conf default of 8600.0).',
+    lower_bound=1.0,
 )
 _VERSION = flags.DEFINE_enum(
     'dlrm_intel_cpu_mlperf_version',
@@ -42,6 +53,8 @@ _VERSION = flags.DEFINE_enum(
     ['4.0', '3.1'],
     'Version of MLPerf Inference to use. 4.0 requires AMX.',
 )
+
+_DEFAULT_CPUS_PER_INSTANCE = 2
 
 
 BENCHMARK_NAME = 'dlrm_intel_cpu_inference'
@@ -180,6 +193,20 @@ def _BuildDocker(vm):
     )
 
 
+def _ValidateTargetQps() -> None:
+  """Ensures configured offline and server target QPS values are finite."""
+  if not math.isfinite(_OFFLINE_TARGET_QPS.value):
+    raise errors.Config.InvalidValue(
+        f'dlrm_intel_cpu_offline_target_qps ({_OFFLINE_TARGET_QPS.value}) '
+        'must be finite.'
+    )
+  if not math.isfinite(_SERVER_TARGET_QPS.value):
+    raise errors.Config.InvalidValue(
+        f'dlrm_intel_cpu_server_target_qps ({_SERVER_TARGET_QPS.value}) '
+        'must be finite.'
+    )
+
+
 def Prepare(bm_spec: benchmark_spec.BenchmarkSpec) -> None:
   """Installs and sets up MLPerf Inference on the target vm.
 
@@ -190,6 +217,11 @@ def Prepare(bm_spec: benchmark_spec.BenchmarkSpec) -> None:
     errors.Config.InvalidValue upon both GPUs and TPUs appear in the config
   """
   vm = bm_spec.vms[0]
+  _ValidateTargetQps()
+  dlrm.ResolveRuntimeConfig(
+      vm.CheckLsCpu().cores_per_socket,  # pyrefly: ignore[missing-attribute]
+      _DEFAULT_CPUS_PER_INSTANCE,
+  )
   vm.Install('dlrm')
   vm.Install('docker')
   vm.RemoteCommand('sudo chmod 666 /var/run/docker.sock')
@@ -214,33 +246,57 @@ def Prepare(bm_spec: benchmark_spec.BenchmarkSpec) -> None:
 def Run(bm_spec):
   """Runs DLRM inference intel implementation."""
   vm = bm_spec.vms[0]
-  cpus_per_socket = vm.CheckLsCpu().cores_per_socket
-  metadata = {
-      'scenario': f'{_BENCHMARK_SCENARIO.value}',
-      'num_sockets': vm.CheckLsCpu().socket_count,
-      'cpus_per_socket': cpus_per_socket,
-      'cpus_per_process': cpus_per_socket,
-      'cpus_for_loadgen': 1,
-      'batch_size': 400,
-      'cpus_per_instance': 2,
-      'target': dlrm.TARGET.value,
+  _ValidateTargetQps()
+  lscpu = vm.CheckLsCpu()
+  num_sockets = lscpu.socket_count
+  cpus_per_socket = lscpu.cores_per_socket
+  runtime_cfg = dlrm.ResolveRuntimeConfig(
+      cpus_per_socket, _DEFAULT_CPUS_PER_INSTANCE
+  )
+  env = dlrm.BuildRuntimeEnv(
+      num_sockets,
+      cpus_per_socket,
+      runtime_cfg,
+      cache_env_var='DNNL_PRIMITIVE_CACHE_CAPACITY',
+  )
+  env['number_cores'] = num_sockets * cpus_per_socket
+  docker_env = dlrm.BuildDockerEnvArgs(env)
+  workdir = f'/opt/workdir/code/dlrm-v2-{dlrm.TARGET.value}/pytorch-cpu-int8'
+  metadata = dlrm.BuildRuntimeMetadata(
+      num_sockets, cpus_per_socket, runtime_cfg, _BENCHMARK_SCENARIO.value
+  )
+  metadata.update({
+      'offline_target_qps': _OFFLINE_TARGET_QPS.value,
+      'server_target_qps': _SERVER_TARGET_QPS.value,
       'version': _VERSION.value,
-  }
-  dlrm.CheckAccuracy(
-      vm.RemoteCommand(
-          "docker exec pkb-dlrm bash -c 'cd"
-          f' /opt/workdir/code/dlrm-v2-{dlrm.TARGET.value}/pytorch-cpu-int8;'
-          f" bash run_main.sh {_BENCHMARK_SCENARIO.value} accuracy int8'"
-      )[0],
-      dlrm.TARGET.value,
+  })
+  vm.RemoteCommand(
+      f"docker exec pkb-dlrm bash -c 'cd {workdir}; "
+      'sed -i -E '
+      '"s/dlrm\\.Offline\\.target_qps = [^[:space:]]+/'
+      f'dlrm.Offline.target_qps = {_OFFLINE_TARGET_QPS.value}/g; '
+      's/dlrm\\.Server\\.target_qps = [^[:space:]]+/'
+      f'dlrm.Server.target_qps = {_SERVER_TARGET_QPS.value}/g" '
+      "user_default.conf'"
+  )
+  if not dlrm.SKIP_ACCURACY_CHECK.value:
+    dlrm.CheckAccuracy(
+        vm.RemoteCommand(
+            f"docker exec {docker_env} pkb-dlrm bash -c 'cd {workdir};"
+            f" bash run_main.sh {_BENCHMARK_SCENARIO.value} accuracy int8'"
+        )[0],
+        dlrm.TARGET.value,
+    )
+  summary_path = (
+      f'output/pytorch-cpu/dlrm/{_BENCHMARK_SCENARIO.value.capitalize()}/'
+      'performance/run_1/mlperf_log_summary.txt'
   )
   stdout, _ = vm.RemoteCommand(
-      'docker exec pkb-dlrm '
+      f'docker exec {docker_env} pkb-dlrm '
       'bash -c '
-      f"'cd /opt/workdir/code/dlrm-v2-{dlrm.TARGET.value}/pytorch-cpu-int8; "
-      f'bash run_main.sh {_BENCHMARK_SCENARIO.value} int8; '
-      f'cat output/pytorch-cpu/dlrm/{_BENCHMARK_SCENARIO.value.capitalize()}/performance/'
-      "run_1/mlperf_log_summary.txt'"
+      f"'cd {workdir} && rm -f {summary_path} && "
+      f'bash run_main.sh {_BENCHMARK_SCENARIO.value} int8 && '
+      f"cat {summary_path}'"
   )
   return dlrm.ParseDlrmSummary(stdout, metadata, _BENCHMARK_SCENARIO.value)
 

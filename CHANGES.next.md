@@ -804,3 +804,9 @@
 -   Omit global `filename` in `fio-parent.job` when
     `--fio_separate_jobs_for_disks` is enabled so per-disk jobs target only
     their own device.
+-   Expose runtime tuning flags (`--dlrm_batch_size`,
+    `--dlrm_cpus_per_instance`, `--dlrm_cpus_for_loadgen`,
+    `--dlrm_processes_per_socket`, `--dlrm_skip_accuracy_check`, and
+    Intel-specific target QPS / cache / OpenMP flags) for
+    `dlrm_intel_cpu_inference` so parameters can be varied across
+    `--run_stage=run` invocations.
