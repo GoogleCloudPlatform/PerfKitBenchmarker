@@ -247,24 +247,15 @@ def Run(bm_spec):
   """Runs DLRM inference intel implementation."""
   vm = bm_spec.vms[0]
   _ValidateTargetQps()
-  lscpu = vm.CheckLsCpu()
-  num_sockets = lscpu.socket_count
-  cpus_per_socket = lscpu.cores_per_socket
-  runtime_cfg = dlrm.ResolveRuntimeConfig(
-      cpus_per_socket, _DEFAULT_CPUS_PER_INSTANCE
-  )
-  env = dlrm.BuildRuntimeEnv(
-      num_sockets,
-      cpus_per_socket,
-      runtime_cfg,
+  env, metadata = dlrm.PrepareRunEnvAndMetadata(
+      vm,
+      _DEFAULT_CPUS_PER_INSTANCE,
+      _BENCHMARK_SCENARIO.value,
       cache_env_var='DNNL_PRIMITIVE_CACHE_CAPACITY',
   )
-  env['number_cores'] = num_sockets * cpus_per_socket
+  env['number_cores'] = env['NUM_SOCKETS'] * env['CPUS_PER_SOCKET']
   docker_env = dlrm.BuildDockerEnvArgs(env)
   workdir = f'/opt/workdir/code/dlrm-v2-{dlrm.TARGET.value}/pytorch-cpu-int8'
-  metadata = dlrm.BuildRuntimeMetadata(
-      num_sockets, cpus_per_socket, runtime_cfg, _BENCHMARK_SCENARIO.value
-  )
   metadata.update({
       'offline_target_qps': _OFFLINE_TARGET_QPS.value,
       'server_target_qps': _SERVER_TARGET_QPS.value,

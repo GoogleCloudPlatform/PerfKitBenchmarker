@@ -43,6 +43,7 @@ _SET_ENV = (
 )
 
 BENCHMARK_NAME = 'dlrm_amd_cpu_inference'
+_DEFAULT_CPUS_PER_INSTANCE = 2
 BENCHMARK_CONFIG = """
 dlrm_amd_cpu_inference:
   description: Runs MLPerf Inference with DLRM reference implementation on CPU.
@@ -89,6 +90,10 @@ def Prepare(bm_spec: benchmark_spec.BenchmarkSpec) -> None:
     errors.Config.InvalidValue upon both GPUs and TPUs appear in the config
   """
   vm = bm_spec.vms[0]
+  dlrm.ResolveRuntimeConfig(
+      vm.CheckLsCpu().cores_per_socket,  # pyrefly: ignore[missing-attribute]
+      _DEFAULT_CPUS_PER_INSTANCE,
+  )
   vm.Install('dlrm')
   vm.InstallPreprovisionedBenchmarkData(
       BENCHMARK_NAME, [_ZIP], linux_packages.INSTALL_DIR
@@ -143,21 +148,15 @@ def Prepare(bm_spec: benchmark_spec.BenchmarkSpec) -> None:
 
 
 def Run(bm_spec: benchmark_spec.BenchmarkSpec) -> list[sample.Sample]:
-  """Runs DLRM inference intel implementation."""
-  # Refactor with Intel benchmarks.
+  """Runs DLRM inference AMD implementation."""
   vm = bm_spec.vms[0]
-  # physical cores since we turn off SMT
-  cpus_per_socket = vm.CheckLsCpu().cores_per_socket  # pyrefly: ignore[missing-attribute]
-  metadata = {
-      'scenario': 'offline',
-      'num_sockets': vm.CheckLsCpu().socket_count,  # pyrefly: ignore[missing-attribute]
-      'cpus_per_socket': cpus_per_socket,
-      'cpus_per_process': cpus_per_socket,
-      'cpus_for_loadgen': 1,
-      'batch_size': 400,
-      'cpus_per_instance': 2,
-      'target': dlrm.TARGET.value,
-  }
+  env, metadata = dlrm.PrepareRunEnvAndMetadata(
+      vm,
+      _DEFAULT_CPUS_PER_INSTANCE,
+      'offline',
+      cache_env_var='ZENDNN_PRIMITIVE_CACHE_CAPACITY',
+  )
+  runtime_exports = dlrm.BuildShellExports(env)
   cmd_prefix = (
       # pyrefly: ignore[missing-attribute]
       f'{_SET_ENV} '
@@ -165,25 +164,25 @@ def Run(bm_spec: benchmark_spec.BenchmarkSpec) -> list[sample.Sample]:
       'chmod 755 run_*.sh; '
       f'export DATA_DIR=/home/{vm.user_name}/mlcommons/data-terabyte; '
       f'export MODEL_DIR=/home/{vm.user_name}/mlcommons; '
-      f'export NUM_SOCKETS={vm.CheckLsCpu().socket_count}; '
-      f'export CPUS_PER_SOCKET={cpus_per_socket}; '
-      f'export CPUS_PER_PROCESS={cpus_per_socket}; '
-      'export CPUS_PER_INSTANCE=2; '
-      'export CPUS_FOR_LOADGEN=1; '
-      'export BATCH_SIZE=400; '
+      f'{runtime_exports} '
   )
-  dlrm.CheckAccuracy(
-      vm.RemoteCommand(
-          f'{cmd_prefix}bash run_main.sh offline accuracy int8',
-          login_shell=True,
-      )[0],
-      dlrm.TARGET.value,
+  if not dlrm.SKIP_ACCURACY_CHECK.value:
+    dlrm.CheckAccuracy(
+        vm.RemoteCommand(
+            f'{cmd_prefix}bash run_main.sh offline accuracy int8',
+            login_shell=True,
+        )[0],
+        dlrm.TARGET.value,
+    )
+  summary_path = (
+      'output/pytorch-cpu/dlrm/Offline/performance/run_1/'
+      'mlperf_log_summary.txt'
   )
   stdout, _ = vm.RemoteCommand(
       f'{cmd_prefix} '
-      './run_main.sh offline int8; '
-      'cat output/pytorch-cpu/dlrm/Offline/performance/run_1/'
-      'mlperf_log_summary.txt',
+      f'rm -f {summary_path} && '
+      './run_main.sh offline int8 && '
+      f'cat {summary_path}',
       login_shell=True,
   )
   return dlrm.ParseDlrmSummary(stdout, metadata, 'offline')

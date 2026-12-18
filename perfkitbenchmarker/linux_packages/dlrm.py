@@ -256,6 +256,60 @@ def BuildDockerEnvArgs(env: Mapping[str, int]) -> str:
   return ' '.join(env_parts)
 
 
+def BuildShellExports(env: Mapping[str, int]) -> str:
+  """Formats validated environment variables as shell `export` statements.
+
+  Args:
+    env: Mapping of environment variable names to integer values.
+
+  Returns:
+    Semicolon-terminated `export KEY=VALUE;` statements.
+
+  Raises:
+    ValueError: If any key in `env` is not a valid shell identifier.
+  """
+  export_parts = []
+  for key, value in env.items():
+    if not _ENV_KEY_RE.fullmatch(key):
+      raise ValueError(f'Invalid environment variable name: {key!r}')
+    export_parts.append(f'export {shlex.quote(f"{key}={value}")};')
+  return ' '.join(export_parts)
+
+
+def PrepareRunEnvAndMetadata(
+    vm,
+    default_cpus_per_instance: int,
+    scenario: str,
+    cache_env_var: str,
+) -> tuple[dict[str, int], dict[str, str | int | float | bool]]:
+  """Resolves runtime config and builds `(env, metadata)` for a DLRMv2 run.
+
+  Args:
+    vm: Target Linux VM whose CPU topology is queried via `CheckLsCpu()`.
+    default_cpus_per_instance: Benchmark-specific default for
+      `CPUS_PER_INSTANCE` when `--dlrm_cpus_per_instance` is unset.
+    scenario: MLPerf scenario name (e.g. `'offline'` or `'server'`).
+    cache_env_var: Environment variable name for `primitive_cache_capacity`
+      (e.g. `'DNNL_PRIMITIVE_CACHE_CAPACITY'` or
+      `'ZENDNN_PRIMITIVE_CACHE_CAPACITY'`).
+
+  Returns:
+    A `(env, metadata)` tuple where `env` maps runtime environment variables to
+    integer values and `metadata` holds common flat `Sample.metadata` entries.
+  """
+  lscpu = vm.CheckLsCpu()
+  num_sockets = lscpu.socket_count
+  cpus_per_socket = lscpu.cores_per_socket
+  runtime_cfg = ResolveRuntimeConfig(cpus_per_socket, default_cpus_per_instance)
+  env = BuildRuntimeEnv(
+      num_sockets, cpus_per_socket, runtime_cfg, cache_env_var=cache_env_var
+  )
+  metadata = BuildRuntimeMetadata(
+      num_sockets, cpus_per_socket, runtime_cfg, scenario
+  )
+  return env, metadata
+
+
 def Install(vm):
   """Download and configure the dlrm data on the VM."""
   vm.InstallPackages('unzip')
