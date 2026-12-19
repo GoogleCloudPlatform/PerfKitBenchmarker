@@ -83,6 +83,16 @@ flags.register_validator(
     'When specified, sysbench_verbose_mode must be between 0 (critical'
     ' messages) and 5 (debug)',
 )
+SYSBENCH_LATENCY_PERCENTILE = flags.DEFINE_integer(
+    'sysbench_latency_percentile',
+    100,
+    'The latency percentile we ask sysbench to compute. Defaults to 100 in '
+    'sysbench_benchmark; unmanaged sysbench benchmarks using '
+    'sysbench.BuildRunCommand use sysbench default (95) unless explicitly '
+    'set.',
+    lower_bound=1,
+    upper_bound=100,
+)
 
 GIT_REPO = 'https://github.com/akopytov/sysbench'
 SYSBENCH_DIR = '~/sysbench'
@@ -334,20 +344,20 @@ def ParseSysbenchTransactions(sysbench_output, metadata) -> list[sample.Sample]:
       'avg: *([0-9]*[.]?[0-9]+)', sysbench_output)
   max_latency = regex_util.ExtractFloat(
       'max: *([0-9]*[.]?[0-9]+)', sysbench_output)
-  percentile_95_latency = None
-  try:
-    percentile_95_latency = regex_util.ExtractFloat(
-        '95th percentile: *([0-9]*[.]?[0-9]+)', sysbench_output
-    )
-  except regex_util.NoMatchError:
-    logging.info('P95 percentile not available in output.')
-
+  percentile_match = re.search(
+      r'(\d+)(?:st|nd|rd|th) percentile: *([0-9]*[.]?[0-9]+)', sysbench_output
+  )
   sample_metadata = metadata.copy()
   sample_metadata['min_latency'] = min_latency
   sample_metadata['average_latency'] = average_latency
   sample_metadata['max_latency'] = max_latency
-  if percentile_95_latency:
-    sample_metadata['percentile_95_latency'] = percentile_95_latency
+  if percentile_match:
+    percentile = percentile_match.group(1)
+    sample_metadata[f'percentile_{percentile}_latency'] = float(
+        percentile_match.group(2)
+    )
+  else:
+    logging.info('Latency percentile not available in output.')
   return [
       sample.Sample('tps', transactions_per_second, 'tps', sample_metadata),
       sample.Sample('qps', queries_per_second, 'qps', sample_metadata),
@@ -437,6 +447,8 @@ def BuildRunCommand(sysbench_parameters: SysbenchInputParameters) -> str:
   """Builds a sysbench run command."""
   cmd = _BuildGenericCommand(sysbench_parameters)
   cmd += [f'--time={FLAGS.sysbench_run_seconds}']
+  if SYSBENCH_LATENCY_PERCENTILE.present:
+    cmd += [f'--percentile={SYSBENCH_LATENCY_PERCENTILE.value}']
   cmd += ['run']
   cmd += [f'--thread-init-timeout={SYSBENCH_THREAD_INIT_TIMEOUT.value}']
   return  f'cd {SYSBENCH_DIR} && ' + ' '.join(cmd)

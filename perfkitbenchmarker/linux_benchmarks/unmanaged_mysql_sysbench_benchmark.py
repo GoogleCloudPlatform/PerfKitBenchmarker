@@ -353,7 +353,19 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
     metadata = sysbench.GetMetadata(sysbench_parameters)
     metadata.update({
         'buffer_pool_size': GetBufferPoolSize(),
+        'innodb_buffer_pool_instances': str(
+            mysql80.INNODB_BUFFER_POOL_INSTANCES.value
+        ),
+        'innodb_redo_log_capacity': mysql80.INNODB_REDO_LOG_CAPACITY.value,
+        'innodb_numa_interleave': str(
+            int(mysql80.INNODB_NUMA_INTERLEAVE.value)
+        ),
+        'max_connections': str(mysql80.MAX_CONNECTIONS.value),
     })
+    if sysbench.SYSBENCH_LATENCY_PERCENTILE.present:
+      metadata['sysbench_latency_percentile'] = str(
+          sysbench.SYSBENCH_LATENCY_PERCENTILE.value
+      )
     results += sysbench.ParseSysbenchTimeSeries(stdout, metadata)
     results += sysbench.ParseSysbenchLatency([stdout], metadata)
     current_transactions = sysbench.ParseSysbenchTransactions(stdout, metadata)

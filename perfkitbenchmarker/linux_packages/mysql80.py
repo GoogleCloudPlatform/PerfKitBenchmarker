@@ -32,6 +32,35 @@ _DISABLE_LOG_BIN = flags.DEFINE_boolean(
     False,
     'Whether to disable binary logging in MySQL.',
 )
+INNODB_BUFFER_POOL_INSTANCES = flags.DEFINE_integer(
+    'mysql_innodb_buffer_pool_instances',
+    16,
+    'Number of InnoDB buffer pool instances (innodb_buffer_pool_instances).',
+    lower_bound=1,
+    upper_bound=64,
+)
+INNODB_REDO_LOG_CAPACITY = flags.DEFINE_string(
+    'mysql_innodb_redo_log_capacity',
+    '16G',
+    'InnoDB redo log capacity with optional K, M, or G unit suffix '
+    '(innodb_redo_log_capacity). Example: 32G, 64G.',
+)
+flags.register_validator(
+    INNODB_REDO_LOG_CAPACITY,
+    lambda value: bool(re.fullmatch(r'^\d+[KMG]?$', value)),
+    'mysql_innodb_redo_log_capacity must match <size>[K|M|G], e.g. 32G.',
+)
+INNODB_NUMA_INTERLEAVE = flags.DEFINE_boolean(
+    'mysql_innodb_numa_interleave',
+    True,
+    'Whether to enable innodb_numa_interleave (1 when true, 0 when false).',
+)
+MAX_CONNECTIONS = flags.DEFINE_integer(
+    'mysql_max_connections',
+    4100,
+    'Maximum simultaneous client connections (max_connections).',
+    lower_bound=1,
+)
 
 
 MYSQL_PSWD = 'perfkitbenchmarker'
@@ -260,6 +289,10 @@ def WriteMysqlConfiguration(
       'scratch_dir': vm.GetScratchDir(),
       'server_id': str(server_id),
       'buffer_pool_size': buffer_pool_size,
+      'buffer_pool_instances': INNODB_BUFFER_POOL_INSTANCES.value,
+      'redo_log_capacity': INNODB_REDO_LOG_CAPACITY.value,
+      'innodb_numa_interleave': int(INNODB_NUMA_INTERLEAVE.value),
+      'max_connections': MAX_CONNECTIONS.value,
       'log_dir': remote_final_log_dir,
       'disable_log_bin': FLAGS.mysql_disable_log_bin,
   }

@@ -94,11 +94,6 @@ flag_util.DEFINE_integerlist(
     'array of thread counts passed to sysbench, one at a time',
     module_name=__name__,
 )
-flags.DEFINE_integer(
-    'sysbench_latency_percentile',
-    100,
-    'The latency percentile we ask sysbench to compute.',
-)
 
 flags.DEFINE_integer(
     'sysbench_report_interval',
@@ -330,7 +325,7 @@ def CreateMetadataFromFlags():
       'sysbench_scale': FLAGS.sysbench_scale,
       'sysbench_warmup_seconds': FLAGS.sysbench_warmup_seconds,
       'sysbench_run_seconds': FLAGS.sysbench_run_seconds,
-      'sysbench_latency_percentile': FLAGS.sysbench_latency_percentile,
+      'sysbench_latency_percentile': sysbench.SYSBENCH_LATENCY_PERCENTILE.value,
       'sysbench_report_interval': FLAGS.sysbench_report_interval,
       'sysbench_txn_isolation_level': _TXN_ISOLATION_LEVEL.value,
       'sysbench_rand_type': UNIFORM,
@@ -705,7 +700,7 @@ def _GetSysbenchRunCommand(
       ('--scale=%d' % FLAGS.sysbench_scale if _IsValidFlag('scale') else ''),
       '--rand-type=%s' % UNIFORM,
       '--threads=%d' % sysbench_thread_count,
-      '--percentile=%d' % FLAGS.sysbench_latency_percentile,
+      '--percentile=%d' % sysbench.SYSBENCH_LATENCY_PERCENTILE.value,
       '--report-interval=%d' % FLAGS.sysbench_report_interval,
       '--max-requests=0',
       '--time=%d' % duration,

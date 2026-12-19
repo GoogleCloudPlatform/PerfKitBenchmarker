@@ -8,6 +8,7 @@ from absl import flags
 from absl.testing import flagsaver
 from perfkitbenchmarker import sample
 from perfkitbenchmarker import test_util
+from perfkitbenchmarker.linux_benchmarks import sysbench_benchmark as _  # pylint: disable=unused-import
 from perfkitbenchmarker.linux_packages import sysbench
 from tests import pkb_common_test_case
 
@@ -23,6 +24,93 @@ class SysbenchTest(pkb_common_test_case.PkbCommonTestCase):
     vm = mock.Mock()
     sysbench._Install(vm)
     self.assertIn('P0001', vm.RemoteCommand.call_args_list[2][0][0])
+
+  @flagsaver.flagsaver(sysbench_run_seconds=60)
+  def testBuildRunCommandWithoutPercentile(self):
+    params = sysbench.SysbenchInputParameters(
+        db_driver='mysql',
+        test='oltp_read_only.lua',
+        db_user='sysbench',
+        db_password='pw',
+        db_name='sysbench',
+        host_ip='10.0.0.1',
+    )
+    run_cmd = sysbench.BuildRunCommand(params)
+    self.assertNotIn('--percentile=', run_cmd)
+    self.assertNotIn(
+        'sysbench_latency_percentile', sysbench.GetMetadata(params)
+    )
+
+  @flagsaver.as_parsed(
+      sysbench_run_seconds='60', sysbench_latency_percentile='99'
+  )
+  def testBuildRunCommandWithPercentile(self):
+    params = sysbench.SysbenchInputParameters(
+        db_driver='mysql',
+        test='oltp_read_only.lua',
+        db_user='sysbench',
+        db_password='pw',
+        db_name='sysbench',
+        host_ip='10.0.0.1',
+    )
+    run_cmd = sysbench.BuildRunCommand(params)
+    load_cmd = sysbench.BuildLoadCommand(params)
+    self.assertIn('--percentile=99 run', run_cmd)
+    self.assertNotIn('--percentile=', load_cmd)
+    self.assertNotIn(
+        'sysbench_latency_percentile', sysbench.GetMetadata(params)
+    )
+
+  @flagsaver.as_parsed(
+      sysbench_run_seconds='60', sysbench_latency_percentile='100'
+  )
+  def testBuildRunCommandWithExplicitDefaultPercentile(self):
+    params = sysbench.SysbenchInputParameters(
+        db_driver='mysql',
+        test='oltp_read_only.lua',
+        db_user='sysbench',
+        db_password='pw',
+        db_name='sysbench',
+        host_ip='10.0.0.1',
+    )
+    run_cmd = sysbench.BuildRunCommand(params)
+    self.assertIn('--percentile=100 run', run_cmd)
+    self.assertNotIn(
+        'sysbench_latency_percentile', sysbench.GetMetadata(params)
+    )
+
+  def testParseSysbenchTransactionsPercentiles(self):
+    template = (
+        'SQL statistics:\n'
+        '    transactions: 100 (10.00 per sec.)\n'
+        '    queries: 200 (20.00 per sec.)\n'
+        'Latency (ms):\n'
+        '    min: 1.00\n'
+        '    avg: 2.00\n'
+        '    max: 5.00\n'
+        '{pct_line}'
+    )
+    samples_95 = sysbench.ParseSysbenchTransactions(
+        template.format(pct_line='    95th percentile: 3.50\n'), {}
+    )
+    self.assertEqual(samples_95[0].metadata['percentile_95_latency'], 3.5)
+    self.assertEqual(samples_95[1].metadata['percentile_95_latency'], 3.5)
+
+    samples_99 = sysbench.ParseSysbenchTransactions(
+        template.format(pct_line='    99th percentile: 4.75\n'), {}
+    )
+    self.assertEqual(samples_99[0].metadata['percentile_99_latency'], 4.75)
+    self.assertNotIn('percentile_95_latency', samples_99[0].metadata)
+
+    samples_91_zero = sysbench.ParseSysbenchTransactions(
+        template.format(pct_line='    91st percentile: 0.00\n'), {}
+    )
+    self.assertEqual(samples_91_zero[0].metadata['percentile_91_latency'], 0.0)
+
+    samples_none = sysbench.ParseSysbenchTransactions(
+        template.format(pct_line=''), {}
+    )
+    self.assertNotIn('percentile_95_latency', samples_none[0].metadata)
 
 
 class MySQLServiceBenchmarkTestCase(

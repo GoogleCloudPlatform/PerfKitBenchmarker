@@ -349,6 +349,10 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
     metadata.update({
         'shared_buffer_size': f'{GetBufferSize()}',
     })
+    if sysbench.SYSBENCH_LATENCY_PERCENTILE.present:
+      metadata['sysbench_latency_percentile'] = str(
+          sysbench.SYSBENCH_LATENCY_PERCENTILE.value
+      )
     results += sysbench.ParseSysbenchTimeSeries(stdout, metadata)
     results += sysbench.ParseSysbenchLatency([stdout], metadata)
     current_transactions = sysbench.ParseSysbenchTransactions(stdout, metadata)

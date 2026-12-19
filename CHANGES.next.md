@@ -325,6 +325,12 @@
 
 ### Enhancements:
 
+-   Add `--mysql_innodb_buffer_pool_instances`,
+    `--mysql_innodb_redo_log_capacity`, `--mysql_innodb_numa_interleave`, and
+    `--mysql_max_connections` flags for `unmanaged_mysql_sysbench`, wire
+    `--sysbench_latency_percentile` into `sysbench.BuildRunCommand` and
+    unmanaged MySQL/PostgreSQL sysbench metadata, and generalize latency
+    percentile parsing in `sysbench.ParseSysbenchTransactions`.
 -   Add numactl and perf support to netperf for analysis
 -   Add support for multi-NIC setups in Redis Memtier benchmark to distribute
     load across multiple network interfaces.
