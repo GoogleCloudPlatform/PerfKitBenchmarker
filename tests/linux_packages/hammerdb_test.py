@@ -22,8 +22,12 @@ import unittest
 from unittest import mock
 
 from absl import flags
+from absl.testing import flagsaver
 from perfkitbenchmarker import sample
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import test_util
+from perfkitbenchmarker import virtual_machine
+from perfkitbenchmarker.linux_packages import hammerdb
 from perfkitbenchmarker.linux_packages.hammerdb import HammerdbBenchmarkError
 from perfkitbenchmarker.linux_packages.hammerdb import ParseResults
 from perfkitbenchmarker.linux_packages.hammerdb import ParseTpcCResults
@@ -844,6 +848,130 @@ class HammerdbcliTest(
     self.assertLen(ParseResults('tpc_h', TPCH_LOG, vm), 23)
     with self.assertRaises(HammerdbBenchmarkError):
       ParseResults('nonexistent', '', vm)
+
+
+class HammerdbInstallTest(pkb_common_test_case.PkbCommonTestCase):
+
+  def _CreateMockVm(self, cpu_arch: str) -> mock.Mock:
+    vm = mock.create_autospec(virtual_machine.BaseVirtualMachine, instance=True)
+    vm.cpu_arch = cpu_arch
+    return vm
+
+  @flagsaver.flagsaver(
+      hammerdbcli_version=hammerdb.HAMMERDB_4_3,
+      db_engine=sql_engine_utils.MYSQL,
+  )
+  def testInstallArm64Mysql(self):
+    vm = self._CreateMockVm(virtual_machine.CPUARCH_AARCH64)
+
+    hammerdb.Install(vm)
+
+    vm.InstallPackages.assert_any_call(
+        'wget build-essential libreadline-dev zlib1g-dev'
+    )
+    vm.InstallPackages.assert_any_call('mysqltcl')
+    install_cmds = '\n'.join(
+        c.args[0] for c in vm.InstallPackages.call_args_list
+    )
+    self.assertNotIn('libpq-dev', install_cmds)
+
+    remote_cmds = '\n'.join(c.args[0] for c in vm.RemoteCommand.call_args_list)
+    self.assertIn('tcl8.6.11-src.tar.gz', remote_cmds)
+    self.assertIn('expect5.45.4.tar.gz', remote_cmds)
+    self.assertIn('cd tcl8.6.11/unix', remote_cmds)
+    self.assertIn('cd expect5.45.4', remote_cmds)
+    self.assertIn('make install', remote_cmds)
+    vm.RemoteCommand.assert_any_call(
+        'sudo cp /usr/lib/tcltk/$(uname -m)-linux-gnu/mysqltcl-3.052/'
+        'libmysqltcl3.052.so /var/lib/google/HammerDB/lib/mysqltcl-3.052/'
+        'libmysqltcl3.052.so'
+    )
+    self.assertNotIn('pgtcl', remote_cmds)
+
+  @flagsaver.flagsaver(
+      hammerdbcli_version=hammerdb.HAMMERDB_4_3,
+      db_engine=sql_engine_utils.POSTGRES,
+  )
+  def testInstallArm64Postgres(self):
+    vm = self._CreateMockVm(virtual_machine.CPUARCH_AARCH64)
+
+    hammerdb.Install(vm)
+
+    vm.InstallPackages.assert_any_call(
+        'wget build-essential libreadline-dev zlib1g-dev libpq-dev'
+    )
+    install_cmds = '\n'.join(
+        c.args[0] for c in vm.InstallPackages.call_args_list
+    )
+    self.assertNotIn('mysqltcl', install_cmds)
+
+    remote_cmds = '\n'.join(c.args[0] for c in vm.RemoteCommand.call_args_list)
+    self.assertIn('tcl8.6.11-src.tar.gz', remote_cmds)
+    self.assertIn('expect5.45.4.tar.gz', remote_cmds)
+    self.assertIn('pgtcl2.1.1.tar.gz', remote_cmds)
+    self.assertIn('cd tcl8.6.11/unix', remote_cmds)
+    self.assertIn('cd expect5.45.4', remote_cmds)
+    self.assertIn('cd pgtcl2.1.1', remote_cmds)
+    self.assertIn('rm -rf pgtcl*', remote_cmds)
+    self.assertNotIn('libmysqltcl3.052.so', remote_cmds)
+
+  @flagsaver.flagsaver(
+      hammerdbcli_version=hammerdb.HAMMERDB_4_3,
+      db_engine=sql_engine_utils.MYSQL,
+  )
+  def testInstallX86Mysql(self):
+    vm = self._CreateMockVm(virtual_machine.CPUARCH_X86_64)
+
+    hammerdb.Install(vm)
+
+    vm.InstallPackages.assert_any_call('mysqltcl')
+    install_cmds = '\n'.join(
+        c.args[0] for c in vm.InstallPackages.call_args_list
+    )
+    self.assertNotIn('build-essential', install_cmds)
+
+    vm.RemoteCommand.assert_any_call(
+        'sudo cp /usr/lib/tcltk/$(uname -m)-linux-gnu/mysqltcl-3.052/'
+        'libmysqltcl3.052.so /var/lib/google/HammerDB/lib/mysqltcl-3.052/'
+        'libmysqltcl3.052.so'
+    )
+    remote_cmds = '\n'.join(c.args[0] for c in vm.RemoteCommand.call_args_list)
+    self.assertNotIn('tcl8.6.11', remote_cmds)
+    self.assertNotIn('expect5.45.4', remote_cmds)
+    self.assertNotIn('pgtcl', remote_cmds)
+
+  @flagsaver.flagsaver(
+      hammerdbcli_version=hammerdb.HAMMERDB_4_3,
+      db_engine=sql_engine_utils.POSTGRES,
+  )
+  def testInstallX86Postgres(self):
+    vm = self._CreateMockVm(virtual_machine.CPUARCH_X86_64)
+
+    hammerdb.Install(vm)
+
+    install_cmds = '\n'.join(
+        c.args[0] for c in vm.InstallPackages.call_args_list
+    )
+    self.assertNotIn('mysqltcl', install_cmds)
+    self.assertNotIn('build-essential', install_cmds)
+
+    remote_cmds = '\n'.join(c.args[0] for c in vm.RemoteCommand.call_args_list)
+    self.assertNotIn('tcl8.6.11', remote_cmds)
+    self.assertNotIn('expect5.45.4', remote_cmds)
+    self.assertNotIn('pgtcl', remote_cmds)
+    self.assertNotIn('libmysqltcl3.052.so', remote_cmds)
+
+  @flagsaver.flagsaver(
+      hammerdbcli_version=hammerdb.HAMMERDB_4_3,
+      db_engine=sql_engine_utils.MYSQL,
+  )
+  def testInstallUnsupportedArchRaises(self):
+    vm = self._CreateMockVm('ppc64le')
+
+    with self.assertRaisesRegex(
+        HammerdbBenchmarkError, 'Unsupported architecture for hammerdb: ppc64le'
+    ):
+      hammerdb.Install(vm)
 
 
 if __name__ == '__main__':

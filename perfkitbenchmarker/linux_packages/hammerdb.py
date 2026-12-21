@@ -934,12 +934,21 @@ def SearchAndReplaceTclScript(
   )
 
 
-def _InstallHammerDbArm(vm: virtual_machine.BaseVirtualMachine):
-  """Install hammerdb on ARM."""
-  # Install build dependencies and PostgreSQL client dev library for pgtcl
-  vm.InstallPackages(
-      'wget build-essential libreadline-dev zlib1g-dev libpq-dev'
-  )
+def _InstallHammerDbArm(
+    vm: virtual_machine.BaseVirtualMachine, db_engine: str
+) -> None:
+  """Installs HammerDB dependencies from source on ARM64 Linux.
+
+  Args:
+    vm: Target ARM64 virtual machine where HammerDB is installed.
+    db_engine: Database engine type returned by `GetDbEngineType`.
+  """
+  is_postgres = db_engine == sql_engine_utils.POSTGRES
+  # Install build dependencies; PostgreSQL also needs client headers for pgtcl.
+  packages = 'wget build-essential libreadline-dev zlib1g-dev'
+  if is_postgres:
+    packages = f'{packages} libpq-dev'
+  vm.InstallPackages(packages)
 
   # Define aarch64 specific flags
   cflags = (
@@ -956,10 +965,11 @@ def _InstallHammerDbArm(vm: virtual_machine.BaseVirtualMachine):
       (
           'wget https://sourceforge.net/projects/expect/files/Expect/5.45.4/expect5.45.4.tar.gz'
       ),
-      (
-          'wget https://sourceforge.net/projects/pgtclng/files/pgtclng/2.1.1/pgtcl2.1.1.tar.gz'
-      ),
   ]
+  if is_postgres:
+    download_commands.append(
+        'wget https://sourceforge.net/projects/pgtclng/files/pgtclng/2.1.1/pgtcl2.1.1.tar.gz'
+    )
   vm.RemoteCommand(' && '.join(download_commands))
 
   # Build Tcl
@@ -998,39 +1008,41 @@ def _InstallHammerDbArm(vm: virtual_machine.BaseVirtualMachine):
   vm.RemoteCommand(' && '.join(build_expect_commands))
 
   # Build pgtcl
-  build_pgtcl_commands = [
-      f'cd {hammerdb_dir}',
-      'tar xf pgtcl2.1.1.tar.gz',
-      'cd pgtcl2.1.1',
-      # Assuming standard paths for libpq-dev headers/libs
-      (
-          'pg_include_path=$(dpkg -L libpq-dev | grep "/libpq-fe\\.h$" | head'
-          ' -n 1 | xargs dirname)'
-      ),
-      (
-          'pg_lib_path=$(dpkg -L libpq-dev | grep "/libpq\\.so$" | head -n 1'
-          ' | xargs dirname)'
-      ),
-      (
-          f'CC="{gcc_bin_dir}/gcc" CXX="{gcc_bin_dir}/g++"'
-          f' LD="{gcc_bin_dir}/gcc"'
-          f' CFLAGS={cflags} CXXFLAGS={cxxflags} ./configure'
-          f' --prefix="{hammerdb_dir}" --enable-64bit'
-          ' --with-postgres-include=${pg_include_path}'
-          ' --with-postgres-lib=${pg_lib_path}'
-      ),
-      'make -j $(nproc)',
-      'make install',
-  ]
-  vm.RemoteCommand(' && '.join(build_pgtcl_commands))
+  if is_postgres:
+    build_pgtcl_commands = [
+        f'cd {hammerdb_dir}',
+        'tar xf pgtcl2.1.1.tar.gz',
+        'cd pgtcl2.1.1',
+        # Assuming standard paths for libpq-dev headers/libs
+        (
+            'pg_include_path=$(dpkg -L libpq-dev | grep "/libpq-fe\\.h$" |'
+            ' head -n 1 | xargs dirname)'
+        ),
+        (
+            'pg_lib_path=$(dpkg -L libpq-dev | grep "/libpq\\.so$" | head -n 1'
+            ' | xargs dirname)'
+        ),
+        (
+            f'CC="{gcc_bin_dir}/gcc" CXX="{gcc_bin_dir}/g++"'
+            f' LD="{gcc_bin_dir}/gcc"'
+            f' CFLAGS={cflags} CXXFLAGS={cxxflags} ./configure'
+            f' --prefix="{hammerdb_dir}" --enable-64bit'
+            ' --with-postgres-include=${pg_include_path}'
+            ' --with-postgres-lib=${pg_lib_path}'
+        ),
+        'make -j $(nproc)',
+        'make install',
+    ]
+    vm.RemoteCommand(' && '.join(build_pgtcl_commands))
 
   # clean up build directories and tarballs
   clean_up_commands = [
       f'cd {hammerdb_dir}',
       'rm -rf expect*',
-      'rm -rf pgtcl*',
       'rm -rf tcl*',
   ]
+  if is_postgres:
+    clean_up_commands.append('rm -rf pgtcl*')
   vm.RemoteCommand(' && '.join(clean_up_commands))
 
 
@@ -1061,41 +1073,40 @@ def Install(vm: virtual_machine.BaseVirtualMachine):
   db_engine = sql_engine_utils.GetDbEngineType(FLAGS.db_engine)
   if (
       HAMMERDB_VERSION.value == HAMMERDB_4_3
-      and db_engine == sql_engine_utils.POSTGRES
+      and db_engine in (sql_engine_utils.POSTGRES, sql_engine_utils.MYSQL)
       and vm.cpu_arch == virtual_machine.CPUARCH_AARCH64
   ):
-    _InstallHammerDbArm(vm)
-  else:
+    _InstallHammerDbArm(vm, db_engine)
+  elif HAMMERDB_VERSION.value == HAMMERDB_4_0:
     # normal install
     # Push Hammerdb install files
-    if HAMMERDB_VERSION.value == HAMMERDB_4_0:
-      install_file = 'install_hammerdb_4_0.sh'
-      # Patches hammerdb 4.0 for Postgres on Azure and time profile frequency
-      files_required = [
-          'pgolap.tcl.patch',
-          'pgoltp.tcl.patch',
-          'postgresql.xml.patch',
-          'etprof-1.1.tm.patch',
-          install_file,
-      ]
+    install_file = 'install_hammerdb_4_0.sh'
+    # Patches hammerdb 4.0 for Postgres on Azure and time profile frequency
+    files_required = [
+        'pgolap.tcl.patch',
+        'pgoltp.tcl.patch',
+        'postgresql.xml.patch',
+        'etprof-1.1.tm.patch',
+        install_file,
+    ]
 
-      for file in files_required:
-        PushCloudSqlTestFile(vm, file, P3RF_CLOUD_SQL_TEST_DIR)
-      vm.RemoteCommand(InLocalDir(f'chmod +x {install_file}'))
-      vm.RemoteCommand(InLocalDir(f'sudo ./{install_file}'))
+    for file in files_required:
+      PushCloudSqlTestFile(vm, file, P3RF_CLOUD_SQL_TEST_DIR)
+    vm.RemoteCommand(InLocalDir(f'chmod +x {install_file}'))
+    vm.RemoteCommand(InLocalDir(f'sudo ./{install_file}'))
 
-    if db_engine == sql_engine_utils.MYSQL:
-      # HammerDB 4 bundles a precompiled libmysqltcl3.052.so linked against
-      # libmysqlclient.so.21, which is unavailable on Ubuntu 26+ (MySQL 8.4 /
-      # libmysqlclient.so.24). Install the distro's mysqltcl package (which
-      # pulls in the matching libmysqlclient) and replace HammerDB's bundled
-      # .so with the distro-compiled one.
-      vm.InstallPackages('mysqltcl')
-      vm.RemoteCommand(
-          'sudo cp /usr/lib/tcltk/$(uname -m)-linux-gnu/mysqltcl-3.052/'
-          f'libmysqltcl3.052.so {HAMMERDB_RUN_LOCATION}/lib/mysqltcl-3.052/'
-          'libmysqltcl3.052.so'
-      )
+  if db_engine == sql_engine_utils.MYSQL:
+    # HammerDB 4 bundles a precompiled x86_64 libmysqltcl3.052.so linked
+    # against libmysqlclient.so.21, which fails on ARM64 (aarch64) and on
+    # Ubuntu 26+ (MySQL 8.4 / libmysqlclient.so.24). Install the distro's
+    # mysqltcl package (which pulls in the matching libmysqlclient) and
+    # replace HammerDB's bundled .so with the distro-compiled one.
+    vm.InstallPackages('mysqltcl')
+    vm.RemoteCommand(
+        'sudo cp /usr/lib/tcltk/$(uname -m)-linux-gnu/mysqltcl-3.052/'
+        f'libmysqltcl3.052.so {HAMMERDB_RUN_LOCATION}/lib/mysqltcl-3.052/'
+        'libmysqltcl3.052.so'
+    )
   if vm.cpu_arch == virtual_machine.CPUARCH_AARCH64:
     vm.RemoteCommand('export LD_LIBRARY_PATH=/usr/lib/aarch64-linux-gnu/')
   else:
