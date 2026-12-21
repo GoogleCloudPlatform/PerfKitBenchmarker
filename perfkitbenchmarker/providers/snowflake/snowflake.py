@@ -23,10 +23,12 @@ import datetime
 import json
 import logging
 import os
+import shlex
 from typing import Any, Union, override
 from absl import flags
 from perfkitbenchmarker import data
 from perfkitbenchmarker import edw_service
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 
@@ -41,6 +43,8 @@ JdbcClientDict = {
 # if you would like to run this benchmark to get the file.
 SNOWFLAKE_PYTHON_CLIENT_FILE = 'sf_python_driver.py'
 SNOWFLAKE_PYTHON_CLIENT_DIR = 'edw/snowflake/clients/python'
+SNOWFLAKE_CA_COMMON_FILE = 'sf_ca_common.py'
+SNOWFLAKE_CA_DRIVER_FILE = 'sf_ca_driver.py'
 
 SNOWFLAKE_CA_AGENT = flags.DEFINE_string(
     'snowflake_ca_agent',
@@ -66,6 +70,26 @@ class SnowflakeClientInterface(edw_service.EdwClientInterface):
   def GetMetadata(self) -> dict[str, str]:
     """Gets the Metadata attributes for the Client Interface."""
     return {'client': FLAGS.snowflake_client_interface}
+
+  def _GetPrivateKeyFile(self) -> str:
+    """Returns the private key filename on the client VM."""
+    if FLAGS.snowflake_jdbc_key_file:
+      return os.path.basename(FLAGS.snowflake_jdbc_key_file)
+    return 'snowflake_keyfile.p8'
+
+  def _PreparePrivateKey(self, package_name: str) -> str:
+    """Pushes or installs the Snowflake key file and locks down permissions."""
+    assert self.client_vm is not None
+    if FLAGS.snowflake_jdbc_key_file:
+      self.client_vm.PushFile(FLAGS.snowflake_jdbc_key_file)
+      key_file = os.path.basename(FLAGS.snowflake_jdbc_key_file)
+    else:
+      key_file = self._GetPrivateKeyFile()
+      self.client_vm.InstallPreprovisionedPackageData(
+          package_name, [key_file], ''
+      )
+    self.client_vm.RemoteCommand(f'chmod 600 {shlex.quote(key_file)}')
+    return key_file
 
 
 class JdbcClientInterface(SnowflakeClientInterface):
@@ -197,17 +221,8 @@ class PythonClientInterface(SnowflakeClientInterface):
   def Prepare(self, package_name: str) -> None:
     """Prepares the client vm to execute query."""
 
-    # Push the private key to the working directory on client vm
-    if FLAGS.snowflake_jdbc_key_file:
-      self.client_vm.PushFile(FLAGS.snowflake_jdbc_key_file)  # pyrefly: ignore[missing-attribute]
-      key_file = os.path.basename(FLAGS.snowflake_jdbc_key_file)
-    else:
-      self.client_vm.InstallPreprovisionedPackageData(  # pyrefly: ignore[missing-attribute]
-          package_name, ['snowflake_keyfile.p8'], ''
-      )
-      key_file = 'snowflake_keyfile.p8'
     # snowflake-connector-python rejects key files writable by group/others.
-    self.client_vm.RemoteCommand(f'chmod 600 {key_file}')  # pyrefly: ignore[missing-attribute]
+    self._PreparePrivateKey(package_name)
 
     # Install dependencies for driver
     self.client_vm.Install('pip')  # pyrefly: ignore[missing-attribute]
@@ -252,7 +267,7 @@ class PythonClientInterface(SnowflakeClientInterface):
         f'--schema {self.schema}',
         f'--user {self.user}',
         f'--account {self.account}',
-        '--credentials_file snowflake_keyfile.p8',
+        f'--credentials_file {shlex.quote(self._GetPrivateKeyFile())}',
     ]
     cmd_parts.extend(additional_args)
     cmd = ' '.join(cmd_parts)
@@ -287,11 +302,13 @@ class PythonClientInterface(SnowflakeClientInterface):
     return self._RunPythonClientCommand('single', args)
 
 
-class ConversationalAnalyticsClientInterface(
+class _BaseSnowflakeCaClientInterface(
     edw_service.BaseConversationalAnalyticsClientInterface,
     SnowflakeClientInterface,
 ):
-  """Conversational Analytics Client Interface subclassing SnowflakeClientInterface."""
+  """Shared client interface for Snowflake Conversational Analytics modes."""
+
+  _DRIVER_FILE: str
 
   @property
   def fetches_results_immediately(self) -> bool:
@@ -315,10 +332,10 @@ class ConversationalAnalyticsClientInterface(
         ' absl-py'
     )
 
-    driver_local_path = data.ResourcePath(
-        os.path.join('edw/snowflake/clients/python', 'sf_ca_driver.py')
-    )
-    self.client_vm.PushFile(driver_local_path, 'sf_ca_driver.py')
+    for filename in (SNOWFLAKE_CA_COMMON_FILE, self._DRIVER_FILE):
+      self.client_vm.PushDataFile(
+          os.path.join(SNOWFLAKE_PYTHON_CLIENT_DIR, filename)
+      )
 
     self.client_vm.PushDataFile(
         os.path.join(
@@ -326,34 +343,25 @@ class ConversationalAnalyticsClientInterface(
             edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
+    self._PreparePrivateKey(package_name)
 
-    # Push the private key to the working directory on client vm
-    if FLAGS.snowflake_jdbc_key_file:
-      self.client_vm.PushFile(FLAGS.snowflake_jdbc_key_file)
-      key_file = os.path.basename(FLAGS.snowflake_jdbc_key_file)
-    else:
-      self.client_vm.InstallPreprovisionedPackageData(
-          package_name, ['snowflake_keyfile.p8'], ''
-      )
-      key_file = 'snowflake_keyfile.p8'
-    # Restrict key file permissions to owner read/write.
-    self.client_vm.RemoteCommand(f'chmod 600 {key_file}')
+  def _GetModeCommandArgs(self) -> list[str]:
+    """Returns mode-specific CLI flags for the CA Python driver."""
+    raise NotImplementedError
 
   @override
   def _GetConversationalAnalyticsCommand(self, remote_query_file: str) -> str:
-    key_file = (
-        os.path.basename(FLAGS.snowflake_jdbc_key_file)
-        if FLAGS.snowflake_jdbc_key_file
-        else 'snowflake_keyfile.p8'
-    )
-    return (
-        'source .venv/bin/activate && python3 sf_ca_driver.py single '
-        f'--snowflake_account={FLAGS.snowflake_account} '
-        f'--snowflake_user={FLAGS.snowflake_user} '
-        f'--credentials_file={key_file} '
-        f'--agent={SNOWFLAKE_CA_AGENT.value} '
-        f'--print_results --query_file={remote_query_file}'
-    )
+    assert FLAGS.snowflake_account
+    assert FLAGS.snowflake_user
+    cmd_parts = [
+        f'source .venv/bin/activate && python3 {self._DRIVER_FILE} single',
+        f'--snowflake_account={shlex.quote(FLAGS.snowflake_account)}',
+        f'--snowflake_user={shlex.quote(FLAGS.snowflake_user)}',
+        f'--credentials_file={shlex.quote(self._GetPrivateKeyFile())}',
+        *self._GetModeCommandArgs(),
+        f'--print_results --query_file={shlex.quote(remote_query_file)}',
+    ]
+    return ' '.join(cmd_parts)
 
   @override
   def _ParseConversationalAnalyticsResults(
@@ -366,6 +374,28 @@ class ConversationalAnalyticsClientInterface(
     query_results = details.get('query_results', {})
     metadata['tokens_consumed'] = query_results['tokens_consumed']
     return execution_time, metadata
+
+
+class ConversationalAnalyticsClientInterface(_BaseSnowflakeCaClientInterface):
+  """Client interface for Snowflake Cortex Agent objects."""
+
+  _DRIVER_FILE = SNOWFLAKE_CA_DRIVER_FILE
+
+  def __init__(self, warehouse: str, database: str, schema: str):
+    super().__init__(warehouse, database, schema)
+    if not SNOWFLAKE_CA_AGENT.value:
+      raise errors.Config.InvalidValue(
+          f'--{SNOWFLAKE_CA_AGENT.name} must be set.'
+      )
+    self.agent = SNOWFLAKE_CA_AGENT.value
+
+  def GetMetadata(self) -> dict[str, str]:
+    metadata = super().GetMetadata()
+    metadata['snowflake_ca_agent'] = self.agent
+    return metadata
+
+  def _GetModeCommandArgs(self) -> list[str]:
+    return [f'--agent={shlex.quote(self.agent)}']
 
 
 def GetSnowflakeClientInterface(
