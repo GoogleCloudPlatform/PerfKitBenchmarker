@@ -99,6 +99,11 @@ rules and report any violations as findings.
     scripts, orchestration glue, and scheduling). Do not bundle
     opportunistic bug fixes (such as intermittent startup errors) into
     feature CLs; split them into independent CLs.
+-   **Resolve Derived Resource State On Demand:** Avoid initializing resource
+    attributes to `None` in `__init__` and populating them in one lifecycle step
+    to be read in another. Instead, expose a `@property` or getter that
+    resolves and caches the value on first access, keeping object state
+    transitions explicit and self-contained.
 
 ## 2. Configuration & Flags
 
@@ -262,7 +267,12 @@ rather than diverging unless there is a strong reason to differ:
     dedicated custom exception types rather than bare `Exception` or overly
     broad `errors.Error`. This is especially important in
     `@vm_util.Retry(retryable_exceptions=...)` so unrelated programming errors
-    fail fast instead of being retried.
+    fail fast instead of being retried. When an internal helper's "unavailable"
+    outcome is expected rather than an error, return `None` (`Optional[...]`)
+    instead of raising and catching a generic exception such as `ValueError`.
+    When ignoring a specific expected error (e.g., `NotFound`), match the exact
+    error condition, re-raise all others, and explain in the warning log why the
+    condition is expected.
 
 ## 5. Coding Standards
 
@@ -299,7 +309,13 @@ rather than diverging unless there is a strong reason to differ:
     resolved note (no action required).
 -   **Memoization:** Implement `@functools.lru_cache` for repetitive operations.
 -   **Type Hinting:** Pytype annotations are mandatory; use concrete types
-    (e.g., `flags.FlagValues`) rather than `Any` whenever the type is known.
+    (e.g., `flags.FlagValues`) rather than `Any` whenever the type is known, and
+    avoid `Any` parameters paired with defensive `isinstance` checks when
+    callers can pass a concrete type or dataclass.
+-   **Prefer Explicit `if/else` Over Inline Ternary Operators:** When assigning
+    variables conditionally (especially multiple related variables or
+    non-trivial expressions), use an explicit `if`/`else` block or default
+    assignment with an `if` override rather than inline ternary expressions.
 -   **Prefer Early-Return Guard Clauses:** Invert preconditions at the start of
     a function into early-return guard clauses (e.g., `if skip_build: return`)
     rather than wrapping the main body in a nested `if` block.
@@ -346,11 +362,12 @@ rather than diverging unless there is a strong reason to differ:
     `SCSI_PD_MACHINE_FAMILIES` instead of listing every NVMe family), and link
     the authoritative documentation (or use `LINT.IfChange`/`LINT.ThenChange`
     when mirroring another file in the repo) as the source of truth.
--   **Group Parallel Per-Entity State into a Dataclass:** When tracking
-    multiple parallel attributes or collections for the same entity (e.g.,
-    separate sets or dicts for installed state, hostnames, and credentials per
-    VM), group them into a single dataclass instead of maintaining synchronized
-    parallel fields.
+-   **Use Dataclasses for Structured State and Multi-Field Records:** When
+    tracking multiple parallel attributes or collections for the same entity
+    (e.g., separate sets or dicts for installed state, hostnames, and
+    credentials per VM), group them into a single dataclass instead of
+    maintaining synchronized parallel fields. Prefer typed dataclasses over
+    untyped dictionaries for multi-field structured records or pass results.
 -   **Keep Inline Remote Shell Commands Simple:** Avoid embedding multi-line
     bash loops, conditionals, counting logic, or long `&&`-chained scripts
     inside Python strings passed to `RemoteCommand`. Handle iteration, counting,
