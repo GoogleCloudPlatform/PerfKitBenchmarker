@@ -85,7 +85,7 @@ class AzureSqlManagedInstance(azure_relational_db.AzureRelationalDb):
 
   SERVER_TYPE = 'mi'
   ENGINE = [sql_engine_utils.SQLSERVER]
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.MANAGED_DB
   # Azure Monitor platform metrics can lag by a few minutes.
   METRICS_COLLECTION_DELAY_SECONDS = 300
 

@@ -94,7 +94,6 @@ class AwsRDSRelationalDb(aws_relational_db.BaseAwsRelationalDb):
   """Implements the RDS database for AWS."""
 
   CLOUD = 'AWS'
-  IS_MANAGED = True
   ENGINE = _RDS_ENGINES
 
   def __init__(self, relational_db_spec):

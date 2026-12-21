@@ -237,7 +237,10 @@ class AwsRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
 
   def CreateDbFromMockSpec(self, mock_spec):
     cls = cast(
-        Any, relational_db.GetRelationalDbClass('AWS', True, mock_spec.engine)
+        Any,
+        relational_db.GetRelationalDbClass(
+            'AWS', relational_db.DeploymentType.MANAGED_DB, mock_spec.engine
+        ),
     )
     aws_db = cls(mock_spec)
 
@@ -275,7 +278,9 @@ class AwsRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
     with self._PatchCriticalObjects():
       db = self.CreateIAASDbFromSpec()
       db._Create()
-      vms = relational_db.VmsToBoot(db.spec.vm_groups)
+      vms = relational_db.VmsToBoot(
+          db.spec.vm_groups, relational_db.DeploymentType.MANAGED_DB
+      )
       self.assertNotIn('servers', vms)
 
   def CreateAuroraMockSpec(self, additional_spec_items=None):

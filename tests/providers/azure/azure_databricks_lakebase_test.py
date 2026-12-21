@@ -126,7 +126,9 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
 
     with self.subTest(name='provider_and_engine'):
       db_class = relational_db.GetRelationalDbClass(
-          provider_info.AZURE, True, sql_engine_utils.LAKEBASE_POSTGRES
+          provider_info.AZURE,
+          relational_db.DeploymentType.MANAGED_DB,
+          sql_engine_utils.LAKEBASE_POSTGRES,
       )
       self.assertIs(db_class, azure_databricks_lakebase.AzureDatabricksLakebase)
       self.assertEqual(
@@ -260,6 +262,7 @@ class AzureDatabricksLakebaseTest(pkb_common_test_case.PkbCommonTestCase):
             'backup_enabled': True,
             'engine_version': '17',
             'client_vm_zone': 'eastus-1',
+            'deployment_type': 'managed_db',
             'use_managed_db': True,
             'instance_id': 'pkb-abc12345',
             'client_vm_disk_type': 'PremiumV2_LRS',

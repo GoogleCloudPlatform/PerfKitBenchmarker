@@ -91,7 +91,7 @@ class AzureRelationalDb(relational_db.BaseRelationalDb):
 
   CLOUD = provider_info.AZURE
   SERVER_TYPE = ''
-  REQUIRED_ATTRS = ['CLOUD', 'IS_MANAGED', 'ENGINE']
+  REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE', 'ENGINE']
 
   database_name: str
 

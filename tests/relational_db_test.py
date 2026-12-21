@@ -5,6 +5,8 @@ import unittest
 from unittest import mock
 
 from absl import flags
+from absl.testing import parameterized
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import relational_db_spec
 from tests import pkb_common_test_case
@@ -96,6 +98,118 @@ class RelationalDbTest(pkb_common_test_case.PkbCommonTestCase):
     metadata = test_db.GetResourceMetadata()
     self.assertEqual(metadata['threads_per_core'], 2)
     self.assertNotIn('disable_smt', metadata)
+
+  @parameterized.named_parameters(
+      (
+          'managed_db',
+          relational_db.DeploymentType.MANAGED_DB,
+          False,
+          {'clients', 'default'},
+      ),
+      (
+          'kubernetes',
+          relational_db.DeploymentType.KUBERNETES,
+          False,
+          {'clients', 'default'},
+      ),
+      (
+          'iaas',
+          relational_db.DeploymentType.IAAS,
+          True,
+          {'clients', 'default', 'controller', 'servers', 'servers_replicas'},
+      ),
+  )
+  def test_vms_to_boot_only_boots_server_vms_for_iaas(
+      self, deployment_type, use_managed_db, expected
+  ):
+    vm_groups = {
+        'clients': 'c',
+        'default': 'd',
+        'controller': 'ctrl',
+        'servers': 's',
+        'servers_replicas': 'sr',
+        'other': 'o',
+    }
+    FLAGS['use_managed_db'].parse(use_managed_db)
+    self.assertEqual(
+        set(
+            relational_db.VmsToBoot(vm_groups, deployment_type=deployment_type)
+        ),
+        expected,
+    )
+
+  def test_spec_rejects_conflicting_deployment_type_without_flag_values(self):
+    with self.assertRaises(errors.Config.InvalidValue):
+      relational_db_spec.RelationalDbSpec(
+          'test',
+          flag_values=None,
+          cloud='GCP',
+          engine='mysql',
+          database_name='db',
+          database_username='user',
+          deployment_type='kubernetes',
+          is_managed_db=True,
+          db_spec={'GCP': {'machine_type': 'n1-standard-1'}},
+          db_disk_spec={'GCP': {'disk_size': 500}},
+      )
+
+  @parameterized.named_parameters(
+      ('k8s_with_managed_true', 'kubernetes', True),
+      ('iaas_with_managed_true', 'iaas', True),
+      ('managed_with_managed_false', 'managed_db', False),
+  )
+  def test_spec_rejects_conflicting_deployment_type_and_is_managed_db(
+      self, deployment_type, is_managed_db
+  ):
+    with self.assertRaises(errors.Config.InvalidValue):
+      self._CreateSpec(
+          deployment_type=deployment_type, is_managed_db=is_managed_db
+      )
+
+  def test_spec_rejects_conflicting_deployment_type_and_use_managed_db_flag(
+      self,
+  ):
+    FLAGS['use_managed_db'].parse(True)
+    with self.assertRaises(errors.Config.InvalidValue):
+      self._CreateSpec(deployment_type='kubernetes')
+
+  def _CreateSpec(self, **overrides):
+    kwargs = {
+        'cloud': 'GCP',
+        'engine': 'mysql',
+        'db_spec': {'GCP': {'machine_type': 'n1-standard-1'}},
+        'db_disk_spec': {'GCP': {'disk_size': 500}},
+        **overrides,
+    }
+    return relational_db_spec.RelationalDbSpec(
+        'test', flag_values=FLAGS, **kwargs
+    )
+
+  def test_spec_is_managed_db_fallback(self):
+    iaas_spec = self._CreateSpec(is_managed_db=False)
+    self.assertEqual(
+        iaas_spec.deployment_type, relational_db.DeploymentType.IAAS
+    )
+    self.assertFalse(iaas_spec.is_managed_db)
+
+  def test_spec_explicit_deployment_type(self):
+    k8s_spec = self._CreateSpec(deployment_type='kubernetes')
+    self.assertEqual(
+        k8s_spec.deployment_type, relational_db.DeploymentType.KUBERNETES
+    )
+    self.assertFalse(k8s_spec.is_managed_db)
+
+  def test_get_resource_metadata_includes_deployment_type(self):
+    k8s_spec = self._CreateSpec(
+        deployment_type=relational_db.DeploymentType.KUBERNETES
+    )
+
+    class _K8sDb(TestBaseRelationalDb):
+      DEPLOYMENT_TYPE = relational_db.DeploymentType.KUBERNETES
+
+    metadata = _K8sDb(k8s_spec).GetResourceMetadata()
+    self.assertEqual(metadata['deployment_type'], 'kubernetes')
+    self.assertFalse(metadata['use_managed_db'])
 
 
 if __name__ == '__main__':

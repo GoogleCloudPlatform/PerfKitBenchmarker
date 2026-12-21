@@ -14,6 +14,7 @@
 """Module containing the spec for relational database services."""
 
 import copy
+import enum
 import json
 
 from absl import logging
@@ -33,6 +34,14 @@ from perfkitbenchmarker.configs import vm_group_decoders
 _NONE_OK = {'default': None, 'none_ok': True}
 
 
+class DeploymentType(enum.StrEnum):
+  """Deployment plane for a relational database resource."""
+
+  MANAGED_DB = 'managed_db'
+  IAAS = 'iaas'
+  KUBERNETES = 'kubernetes'
+
+
 def GetRelationalDbSpecClass(cloud, engine):
   """Get the RelationalDbSpec class corresponding to 'cloud' and 'engine'."""
   return spec.GetSpecClass(RelationalDbSpec, CLOUD=cloud, ENGINE=engine)
@@ -48,6 +57,7 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
     database_name: Name of the database.
     database_username: Admin username for the database.
     database_password: Admin password for the database.
+    deployment_type: Deployment plane (`managed_db`, `iaas`, or `kubernetes`).
     is_managed_db: Specifies whether or not this is a managed DB service as
       opposed to unmanaged (installed on infrastructure).
     db_tier: Specifies what tier the database is in.
@@ -64,6 +74,7 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
   database_name: str
   database_username: str
   database_password: str
+  deployment_type: DeploymentType
   is_managed_db: bool
   db_tier: str
   db_disk_spec: disk.BaseDiskSpec
@@ -73,6 +84,25 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
 
   def __init__(self, component_full_name, flag_values=None, **kwargs):
     super().__init__(component_full_name, flag_values=flag_values, **kwargs)
+    if self.deployment_type is None:
+      self.deployment_type = (
+          DeploymentType.MANAGED_DB
+          if self.is_managed_db is None or self.is_managed_db
+          else DeploymentType.IAAS
+      )
+    else:
+      self.deployment_type = DeploymentType(self.deployment_type)
+
+    expected_managed = self.deployment_type == DeploymentType.MANAGED_DB
+    if (
+        self.is_managed_db is not None
+        and self.is_managed_db != expected_managed
+    ):
+      raise errors.Config.InvalidValue(
+          f'Conflicting deployment_type={self.deployment_type!r} and'
+          f' is_managed_db={self.is_managed_db!r}.'
+      )
+    self.is_managed_db = expected_managed
     # TODO(user): This is a lot of boilerplate, and is repeated
     # below in VmGroupSpec. See if some can be consolidated. Maybe we can
     # specify a VmGroupSpec instead of both vm_spec and disk_spec.
@@ -160,7 +190,14 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
             {'default': None},
         ),
         'backup_enabled': (option_decoders.BooleanDecoder, {'default': True}),
-        'is_managed_db': (option_decoders.BooleanDecoder, {'default': True}),
+        'deployment_type': (
+            option_decoders.EnumDecoder,
+            {
+                'valid_values': [*DeploymentType, None],
+                'default': None,
+            },
+        ),
+        'is_managed_db': (option_decoders.BooleanDecoder, {'default': None}),
         'family': (option_decoders.StringDecoder, {'default': None}),
         'db_tier': (option_decoders.StringDecoder, {'default': None}),
         'db_spec': (spec.PerCloudConfigDecoder, {}),

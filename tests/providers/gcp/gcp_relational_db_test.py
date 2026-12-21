@@ -226,7 +226,9 @@ class GcpMysqlRelationalDbTestCase(pkb_common_test_case.PkbCommonTestCase):
     with PatchCriticalObjects():
       db = CreateIAASDbFromSpec(self.createMySQLSpecDict())
       db._Create()
-      vms = relational_db.VmsToBoot(db.spec.vm_groups)
+      vms = relational_db.VmsToBoot(
+          db.spec.vm_groups, relational_db.DeploymentType.MANAGED_DB
+      )
       self.assertNotIn('servers', vms)
 
   def testCreateWithBackupDisabled(self):

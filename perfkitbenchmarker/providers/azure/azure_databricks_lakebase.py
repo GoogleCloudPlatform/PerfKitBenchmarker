@@ -152,9 +152,9 @@ class AzureDatabricksLakebaseSpec(relational_db_spec.RelationalDbSpec):
 class AzureDatabricksLakebase(relational_db.BaseRelationalDb):
   """Object representing an Azure Databricks Lakebase PostgreSQL service."""
 
-  REQUIRED_ATTRS = ['CLOUD', 'IS_MANAGED', 'ENGINE']
+  REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE', 'ENGINE']
   CLOUD = provider_info.AZURE
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.MANAGED_DB
   ENGINE = [sql_engine_utils.LAKEBASE_POSTGRES]
   DEFAULT_PORT = DEFAULT_LAKEBASE_PORT
 

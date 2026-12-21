@@ -232,7 +232,10 @@ class BenchmarkSpec:
     self.vms_to_boot = {}
     if self.config.relational_db:  # pyrefly: ignore[missing-attribute]
       self.vms_to_boot.update(
-          relational_db.VmsToBoot(self.config.relational_db.vm_groups)  # pyrefly: ignore[missing-attribute]
+          relational_db.VmsToBoot(
+              self.config.relational_db.vm_groups,  # pyrefly: ignore[missing-attribute]
+              deployment_type=self.config.relational_db.deployment_type,  # pyrefly: ignore[missing-attribute]
+          )
       )
     if self.config.vm_groups:
       self.vms_to_boot.update(self.config.vm_groups)
@@ -509,11 +512,11 @@ class BenchmarkSpec:
     if self._InitializeFromSpec('relational_db', self.config.relational_db):  # pyrefly: ignore[bad-argument-type]
       return
     cloud = self.config.relational_db.cloud  # pyrefly: ignore[missing-attribute]
-    is_managed_db = self.config.relational_db.is_managed_db  # pyrefly: ignore[missing-attribute]
+    deployment_type = self.config.relational_db.deployment_type  # pyrefly: ignore[missing-attribute]
     engine = self.config.relational_db.engine  # pyrefly: ignore[missing-attribute]
     providers.LoadProvider(cloud)
     relational_db_class = relational_db.GetRelationalDbClass(
-        cloud, is_managed_db, engine
+        cloud, deployment_type, engine
     )
     if not self.config.relational_db.engine_version:  # pyrefly: ignore[missing-attribute]
       self.config.relational_db.engine_version = (  # pyrefly: ignore[missing-attribute]

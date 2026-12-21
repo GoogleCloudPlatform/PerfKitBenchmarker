@@ -31,8 +31,8 @@ MSSQL_PID = 'developer'  # Edition of SQL server on Linux
 class IAASRelationalDb(relational_db.BaseRelationalDb):
   """Object representing a IAAS relational database Service."""
 
-  IS_MANAGED = False
-  REQUIRED_ATTRS = ['CLOUD', 'IS_MANAGED', 'ENGINE']
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.IAAS
+  REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE', 'ENGINE']
   DEFAULT_ENGINE_VERSION = None
 
   def __init__(self, relational_db_spec):

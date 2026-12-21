@@ -32,7 +32,9 @@ def GetTestSpannerInstance(engine='spanner-googlesql'):
   spanner_class = cast(
       Type[gcp_spanner.GcpSpannerInstance],
       relational_db.GetRelationalDbClass(
-          cloud='GCP', is_managed_db=True, engine=engine
+          cloud='GCP',
+          deployment_type=relational_db.DeploymentType.MANAGED_DB,
+          engine=engine,
       ),
   )
   return spanner_class(spanner_spec)

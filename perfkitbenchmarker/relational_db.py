@@ -32,6 +32,7 @@ from perfkitbenchmarker import data
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import log_util
 from perfkitbenchmarker import os_types
+from perfkitbenchmarker import relational_db_spec as rdb_spec
 from perfkitbenchmarker import resource
 from perfkitbenchmarker import sample
 from perfkitbenchmarker import sql_engine_utils
@@ -293,39 +294,62 @@ class UnsupportedError(Exception):
   pass
 
 
-def GetRelationalDbClass(cloud, is_managed_db, engine):
+DeploymentType = rdb_spec.DeploymentType
+
+
+def GetRelationalDbClass(cloud, deployment_type: DeploymentType, engine):
   """Get the RelationalDb class corresponding to 'cloud'.
 
   Args:
-    cloud: name of cloud to get the class for
-    is_managed_db: is the database self managed or database a a service
-    engine: database engine type
+    cloud: name of cloud to get the class for.
+    deployment_type: deployment plane (`DeploymentType`).
+    engine: database engine type.
 
   Returns:
-    BaseRelationalDb class with the cloud attribute of 'cloud'.
+    BaseRelationalDb class with the matching cloud and deployment type.
   """
   try:
     return resource.GetResourceClass(
-        BaseRelationalDb, CLOUD=cloud, IS_MANAGED=is_managed_db, ENGINE=engine
+        BaseRelationalDb,
+        CLOUD=cloud,
+        DEPLOYMENT_TYPE=deployment_type,
+        ENGINE=engine,
     )
   except errors.Resource.SubclassNotFoundError:
     pass
 
   return resource.GetResourceClass(
-      BaseRelationalDb, CLOUD=cloud, IS_MANAGED=is_managed_db
+      BaseRelationalDb, CLOUD=cloud, DEPLOYMENT_TYPE=deployment_type
   )
 
 
-def VmsToBoot(vm_groups):
+def VmsToBoot(
+    vm_groups: dict[str, Any],
+    deployment_type: DeploymentType,
+) -> dict[str, Any]:
+  """Returns the subset of `vm_groups` to boot for the given deployment plane.
+
+  Only `DeploymentType.IAAS` boots `controller`, `servers`, and
+  `servers_replicas` groups; `MANAGED_DB` and `KUBERNETES` only boot client
+  groups.
+
+  Args:
+    vm_groups: Mapping of VM group name to group spec.
+    deployment_type: Deployment plane (`DeploymentType`).
+
+  Returns:
+    Filtered mapping of VM groups to boot.
+  """
   # TODO(user): Enable replications.
+  boot_server_vms = deployment_type == DeploymentType.IAAS
   return {
       name: spec  # pylint: disable=g-complex-comprehension
       for name, spec in vm_groups.items()
       if name == 'clients'
       or name == 'default'
-      or (not FLAGS.use_managed_db and name == 'controller')
-      or (not FLAGS.use_managed_db and name == 'servers')
-      or (not FLAGS.use_managed_db and name == 'servers_replicas')
+      or (boot_server_vms and name == 'controller')
+      or (boot_server_vms and name == 'servers')
+      or (boot_server_vms and name == 'servers_replicas')
   }
 
 
@@ -345,9 +369,9 @@ class MetricSpec:
 class BaseRelationalDb(resource.BaseResource):
   """Object representing a relational database Service."""
 
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = DeploymentType.MANAGED_DB
   RESOURCE_TYPE = 'BaseRelationalDb'
-  REQUIRED_ATTRS = ['CLOUD', 'IS_MANAGED']
+  REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE']
   METRICS_COLLECTION_DELAY_SECONDS = 0
 
   def __init__(self, relational_db_spec):
@@ -366,7 +390,8 @@ class BaseRelationalDb(resource.BaseResource):
     self.engine_type = sql_engine_utils.GetDbEngineType(self.engine)
     self.instance_id = 'pkb-db-instance-' + FLAGS.run_uri
     self.port = self.GetDefaultPort()
-    self.is_managed_db = self.IS_MANAGED
+    self.deployment_type = self.DEPLOYMENT_TYPE
+    self.is_managed_db = self.DEPLOYMENT_TYPE == DeploymentType.MANAGED_DB
     self.endpoint = ''
     self.replica_endpoint = ''
     self.client_vms = []
@@ -578,6 +603,7 @@ class BaseRelationalDb(resource.BaseResource):
         'backup_enabled': self.spec.backup_enabled,
         'engine_version': self.spec.engine_version,
         'client_vm_zone': getattr(client_vm_spec, 'zone', None),
+        'deployment_type': str(self.deployment_type),
         'use_managed_db': self.is_managed_db,
         'instance_id': self.instance_id,
         'client_vm_disk_type': getattr(client_disk_spec, 'disk_type', None),

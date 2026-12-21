@@ -55,7 +55,7 @@ class AwsAuroraRelationalDb(aws_relational_db.BaseAwsRelationalDb):
   """Implements the aurora database for AWS."""
 
   CLOUD = 'AWS'
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.MANAGED_DB
   ENGINE = _AURORA_ENGINES
 
   def __init__(self, relational_db_spec):

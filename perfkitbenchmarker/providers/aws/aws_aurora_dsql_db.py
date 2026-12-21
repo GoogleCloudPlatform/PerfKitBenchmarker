@@ -81,7 +81,7 @@ class AwsAuroraDsqlRelationalDb(aws_relational_db.BaseAwsRelationalDb):
   """Implements the aurora DSQL database for AWS."""
 
   CLOUD = 'AWS'
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db_spec.DeploymentType.MANAGED_DB
   ENGINE = _AURORA_DSQL_ENGINES
   READY_TIMEOUT = 60 * 60
 

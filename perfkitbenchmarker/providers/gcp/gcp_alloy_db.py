@@ -96,9 +96,9 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
   """
 
   CLOUD = 'GCP'
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.MANAGED_DB
   ENGINE = 'alloydb-postgresql'
-  REQUIRED_ATTRS = ['CLOUD', 'IS_MANAGED', 'ENGINE']
+  REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE', 'ENGINE']
 
   def __init__(self, db_spec: relational_db_spec.RelationalDbSpec):
     super().__init__(db_spec)

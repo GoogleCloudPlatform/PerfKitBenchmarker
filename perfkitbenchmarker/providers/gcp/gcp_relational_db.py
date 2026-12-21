@@ -222,7 +222,7 @@ class GCPRelationalDb(relational_db.BaseRelationalDb):
   """
 
   CLOUD = provider_info.GCP
-  IS_MANAGED = True
+  DEPLOYMENT_TYPE = relational_db.DeploymentType.MANAGED_DB
   METRICS_COLLECTION_DELAY_SECONDS = 165
 
   def __init__(self, relational_db_spec):

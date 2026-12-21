@@ -136,10 +136,7 @@ def _PrepareServer(db: iaas_relational_db.IAASRelationalDb):
   optimized_server_config = (
       hammerdb.HAMMERDB_OPTIMIZED_SERVER_CONFIGURATION.value
   )
-  if (
-      optimized_server_config != hammerdb.NON_OPTIMIZED
-      and not FLAGS.use_managed_db
-  ):
+  if optimized_server_config != hammerdb.NON_OPTIMIZED:
     SetOptimizedServerConfiguration(optimized_server_config, db.server_vm, db)
   elif db.engine == sql_engine_utils.POSTGRES:
     custom_server_config = hammerdb.HAMMERDB_SERVER_CONFIGURATION.value
@@ -199,7 +196,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
 
   client_vm.Install('hammerdb')
 
-  if not FLAGS.use_managed_db:
+  if db.deployment_type == relational_db.DeploymentType.IAAS:
     _PrepareServer(db)
 
   db_service = None
@@ -214,7 +211,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
       user=db.spec.database_username,
       is_managed_azure=(
           FLAGS.cloud == 'Azure'
-          and FLAGS.use_managed_db
+          and db.is_managed_db
           and db.engine != sql_engine_utils.LAKEBASE_POSTGRES
       ),
       db_engine_version=db.spec.engine_version,
@@ -416,7 +413,7 @@ def _ReconfigureRunScriptForVirtualUsers(
       user=db.spec.database_username,
       is_managed_azure=(
           FLAGS.cloud == 'Azure'
-          and FLAGS.use_managed_db
+          and db.is_managed_db
           and db.engine != sql_engine_utils.LAKEBASE_POSTGRES
       ),
       db_engine_version=db.spec.engine_version,
