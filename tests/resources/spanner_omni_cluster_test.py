@@ -27,13 +27,17 @@ from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
 from perfkitbenchmarker import errors
+from perfkitbenchmarker import provider_info
+from perfkitbenchmarker import providers
+from perfkitbenchmarker import relational_db
+from perfkitbenchmarker import relational_db_spec
 from perfkitbenchmarker import resource
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.configs import benchmark_config_spec
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.linux_packages import pgadapter
-
 # Register GCP flags (such as --spanner_omni_gcs_backup_bucket) at import time
 # so PkbCommonTestCase's flagsaver snapshot preserves them across tests.
 from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_cluster
@@ -56,7 +60,8 @@ class FakeSpannerOmniClusterSpec(
 ):
   """Provider spec stub with a provider-specific backup bucket option."""
 
-  CLOUD = 'FakeOmniCloud'
+  CLOUD = provider_info.UNIT_TEST
+  ENGINE = [sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES]
 
   @classmethod
   def _GetOptionDecoderConstructions(cls):
@@ -71,7 +76,8 @@ class FakeSpannerOmniClusterSpec(
 class FakeSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
   """Provider stub used to test the cloud-agnostic base class."""
 
-  CLOUD = 'FakeOmniCloud'
+  CLOUD = provider_info.UNIT_TEST
+  ENGINE = sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
   HELM_PLATFORM = 'fake-platform'
   STORAGE_CLASS = 'fake-storage-class'
 
@@ -131,6 +137,7 @@ def _PodsJson(*pods):
 
 def _Spec(**kwargs):
   kwargs.setdefault('cloud', FakeSpannerOmniCluster.CLOUD)
+  kwargs.setdefault('engine', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES)
   kwargs.setdefault('database_name', 'benchbase')
   kwargs.setdefault('license_uri', '/fake/spanner_omni_license')
   return FakeSpannerOmniClusterSpec(
@@ -143,6 +150,7 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
   def setUp(self):
     super().setUp()
     FLAGS.mark_as_parsed()
+    FLAGS.run_uri = 'test-uri'
     self.temp_dir = self.create_tempdir().full_path
     self.enter_context(
         mock.patch.object(
@@ -150,6 +158,9 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
         )
     )
     self.enter_context(mock.patch.object(time, 'sleep', autospec=True))
+    self.enter_context(
+        mock.patch.object(providers, 'LoadProvider', autospec=True)
+    )
     FLAGS.kubectl = 'kubectl'
     FLAGS.kubeconfig = '/tmp/kubeconfig'
     self.mock_cluster = mock.create_autospec(
@@ -191,10 +202,15 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
         _DefaultRemoteCommandWithReturnCode
     )
 
-  def _Construct(self, omni_spec, cluster=None):
-    omni_cluster = FakeSpannerOmniCluster(
-        omni_spec, self.mock_cluster if cluster is None else cluster
+  def _ConstructNoVms(self, omni_spec, cluster=None):
+    omni_cluster = FakeSpannerOmniCluster(omni_spec)
+    omni_cluster.SetContainerCluster(
+        self.mock_cluster if cluster is None else cluster
     )
+    return omni_cluster
+
+  def _Construct(self, omni_spec, cluster=None):
+    omni_cluster = self._ConstructNoVms(omni_spec, cluster)
     omni_cluster.SetVms({'clients': [self.mock_client_vm]})
     return omni_cluster
 
@@ -266,7 +282,10 @@ class SpecTest(SpannerOmniClusterTestBase):
 
   def testLicenseUriDefinedOnBaseSpec(self):
     omni_spec = spanner_omni_cluster_spec.SpannerOmniClusterSpec(
-        'test_component', flag_values=FLAGS, cloud='Unknown'
+        'test_component',
+        flag_values=FLAGS,
+        cloud=provider_info.UNIT_TEST,
+        engine=sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
     )
     self.assertIsNone(omni_spec.license_uri)
     self.assertFalse(hasattr(omni_spec, 'gcs_backup_bucket'))
@@ -285,16 +304,19 @@ class SpecTest(SpannerOmniClusterTestBase):
     ):
       FakeSpannerOmniCluster.CheckSpecPrerequisites(_Spec(license_uri=None))
 
-  def testGetSpannerOmniClusterSpecClass(self):
+  def testGetRelationalDbSpecClass(self):
     self.assertIs(
-        spanner_omni_cluster_spec.GetSpannerOmniClusterSpecClass(
-            FakeSpannerOmniCluster.CLOUD
+        relational_db_spec.GetRelationalDbSpecClass(
+            FakeSpannerOmniCluster.CLOUD,
+            sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
         ),
         FakeSpannerOmniClusterSpec,
     )
     self.assertIs(
-        spanner_omni_cluster_spec.GetSpannerOmniClusterSpecClass('Unknown'),
-        spanner_omni_cluster_spec.SpannerOmniClusterSpec,
+        relational_db_spec.GetRelationalDbSpecClass(
+            'GCP', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
+        ),
+        gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec,
     )
 
   def testDecodedFromBenchmarkConfig(self):
@@ -302,13 +324,14 @@ class SpecTest(SpannerOmniClusterTestBase):
         'omni_benchmark',
         flag_values=FLAGS,
         vm_groups={},
-        spanner_omni_cluster={
+        relational_db={
             'cloud': 'GCP',
+            'engine': sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
             'database_name': 'sbtest',
         },
     )
-    omni_spec = config_spec.spanner_omni_cluster  # pyrefly: ignore[missing-attribute]
-    # Decoded with the provider spec registered for the cloud.
+    omni_spec = config_spec.relational_db  # pyrefly: ignore[missing-attribute]
+    # Decoded with the provider spec registered for the cloud and engine.
     self.assertIsInstance(
         omni_spec, gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec
     )
@@ -324,12 +347,13 @@ class SpecTest(SpannerOmniClusterTestBase):
         'omni_benchmark',
         flag_values=FLAGS,
         vm_groups={},
-        spanner_omni_cluster={
+        relational_db={
             'cloud': 'AWS',
+            'engine': sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
             'database_name': 'sbtest',
         },
     )
-    omni_spec = config_spec.spanner_omni_cluster  # pyrefly: ignore[missing-attribute]
+    omni_spec = config_spec.relational_db  # pyrefly: ignore[missing-attribute]
     self.assertIsInstance(
         omni_spec, gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec
     )
@@ -345,13 +369,18 @@ class SpecTest(SpannerOmniClusterTestBase):
           'omni_benchmark',
           flag_values=FLAGS,
           vm_groups={},
-          spanner_omni_cluster={'database_name': 'sbtest'},
+          relational_db={
+              'engine': sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
+              'database_name': 'sbtest',
+          },
       )
 
-  def testGetSpannerOmniClusterClass(self):
+  def testGetRelationalDbClass(self):
     self.assertIs(
-        spanner_omni_cluster.GetSpannerOmniClusterClass(
-            FakeSpannerOmniCluster.CLOUD
+        relational_db.GetRelationalDbClass(
+            FakeSpannerOmniCluster.CLOUD,
+            relational_db.DeploymentType.KUBERNETES,
+            sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
         ),
         FakeSpannerOmniCluster,
     )
@@ -647,15 +676,36 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     loader_vm = mock.create_autospec(
         virtual_machine.BaseVirtualMachine, instance=True
     )
-    cluster = FakeSpannerOmniCluster(
-        _Spec(client_vm_group='loaders'), self.mock_cluster
-    )
+    cluster = self._ConstructNoVms(_Spec(client_vm_group='loaders'))
     cluster.SetVms({'clients': [self.mock_client_vm], 'loaders': [loader_vm]})
 
     self.assertIs(cluster.client_vm, loader_vm)
 
+  def testClientVmSetterSynchronizesQueryTools(self):
+    vm1 = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True
+    )
+    vm2 = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True
+    )
+    vm3 = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True
+    )
+    cluster = self._ConstructNoVms(_Spec())
+
+    cluster.client_vm = vm1
+    self.assertIs(cluster.client_vm, vm1)
+    self.assertEqual(cluster.client_vms, [vm1])
+    self.assertEqual([t.vm for t in cluster.client_vms_query_tools], [vm1])
+
+    cluster.SetVms({'clients': [vm1, vm2]})
+    cluster.client_vm = vm3
+    self.assertIs(cluster.client_vm, vm3)
+    self.assertEqual(cluster.client_vms, [vm3, vm2])
+    self.assertEqual([t.vm for t in cluster.client_vms_query_tools], [vm3, vm2])
+
   def testSetVmsRaisesWhenClientVmGroupMissingOrEmpty(self):
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
     for vm_groups in ({}, {'clients': []}):
       with self.assertRaisesRegex(
           errors.Config.InvalidValue, "requires the 'clients' vm_group"
@@ -663,7 +713,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
         cluster.SetVms(vm_groups)
 
   def testCreateWithoutSetVmsRaises(self):
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
 
     with self.assertRaisesRegex(
         errors.Resource.CreationError, r'no client VM; call SetVms'
@@ -1065,7 +1115,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
 
   def testDeleteWithoutClientVmSkipsStopPgAdapter(self):
     self.mock_run_kubectl.return_value = ('', '', 0)
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
     mock_stop = self.enter_context(
         mock.patch.object(cluster, 'StopPgAdapter', autospec=True)
     )
@@ -1191,7 +1241,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
       )
 
   def testGetResourceMetadataWithoutClientVmRaises(self):
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
 
     with self.assertRaises(AssertionError):
       cluster.GetResourceMetadata()
@@ -1348,7 +1398,7 @@ class CliTest(SpannerOmniClusterTestBase):
         return_value=(base64.b64encode(b'From-Secret-1').decode(), '', 0)
     )
     cluster = self._NewCluster()
-    cluster.container_cluster = None  # pyrefly: ignore[bad-assignment]
+    cluster._container_cluster = None
     dummy_vm = _PicklableDummyVm()
     cluster.SetVms({'clients': [dummy_vm]})  # pyrefly: ignore[bad-argument-type]
     vm_state = cluster._GetClientVmState(dummy_vm)  # pyrefly: ignore[bad-argument-type]
@@ -1383,7 +1433,7 @@ class CliTest(SpannerOmniClusterTestBase):
         b'-----BEGIN CERTIFICATE-----\nCACHED\n-----END CERTIFICATE-----\n'
     )
     cluster = self._NewCluster()
-    cluster.container_cluster = None  # pyrefly: ignore[bad-assignment]
+    cluster._container_cluster = None
     dummy_vm = _PicklableDummyVm()
     cluster.SetVms({'clients': [dummy_vm]})  # pyrefly: ignore[bad-argument-type]
     cluster._ca_cert_pem = cached_ca_pem
@@ -1837,10 +1887,6 @@ class CliTest(SpannerOmniClusterTestBase):
       self._NewCluster().RunDDLQuery('ANALYZE;')
 
   def testRunDDLQueryRaisesRunErrorOnPollTimeout(self):
-    times = iter([0.0, 1.0, 200.0])
-    self.enter_context(
-        mock.patch.object(time, 'time', side_effect=lambda: next(times, 200.0))
-    )
     self._MockKubectl(
         side_effect=[
             (
@@ -1859,7 +1905,8 @@ class CliTest(SpannerOmniClusterTestBase):
         errors.Benchmarks.RunError,
         'Timed out waiting for Spanner Omni operation op_slow',
     ):
-      self._NewCluster().RunDDLQuery('ANALYZE;', timeout=60)
+      # The next poll would exceed this timeout, so no second poll is needed.
+      self._NewCluster().RunDDLQuery('ANALYZE;', timeout=1)
 
   def testRunDDLQueryParsesOperationIdAfterSpinnerFrames(self):
     mock_kubectl = self._MockKubectl(
@@ -2242,7 +2289,7 @@ class ClientTest(SpannerOmniClusterTestBase):
         self.mock_client_vm.RemoteCommandWithReturnCode.side_effect
     )
 
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
     cluster.SetVms({'clients': [self.mock_client_vm, second_vm]})
     cluster.pod_endpoints = [('spanner-a-rt-0', '10.68.0.5')]
     cluster._admin_password = 'generated-password'
@@ -2347,7 +2394,7 @@ class ClientTest(SpannerOmniClusterTestBase):
     self.assertEqual(sum(1 for cmd in remote_cmds if 'pgadapter.jar' in cmd), 2)
 
   def testClientPropertiesWithoutSetVmsRaise(self):
-    cluster = FakeSpannerOmniCluster(_Spec(), self.mock_cluster)
+    cluster = self._ConstructNoVms(_Spec())
     for attr in ('client_vm', 'client_vm_query_tools'):
       with self.subTest(attr=attr):
         with self.assertRaisesRegex(

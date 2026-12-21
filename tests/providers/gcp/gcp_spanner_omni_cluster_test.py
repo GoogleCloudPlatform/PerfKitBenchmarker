@@ -20,13 +20,14 @@ from unittest import mock
 from absl import flags
 from absl.testing import flagsaver
 from perfkitbenchmarker import errors
+from perfkitbenchmarker import relational_db
+from perfkitbenchmarker import relational_db_spec
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_cluster
 from perfkitbenchmarker.providers.gcp import google_kubernetes_engine
 from perfkitbenchmarker.providers.gcp import util as gcp_util
-from perfkitbenchmarker.resources import spanner_omni_cluster
-from perfkitbenchmarker.resources import spanner_omni_cluster_spec
 from perfkitbenchmarker.resources.container_service import container
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
 from tests import pkb_common_test_case
@@ -40,6 +41,7 @@ def _Spec(**kwargs):
       'test_component',
       flag_values=FLAGS,
       cloud='GCP',
+      engine=sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
       database_name='benchbase',
       root_servers_per_zone=1,
       **kwargs,
@@ -51,6 +53,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
   def setUp(self):
     super().setUp()
     FLAGS.mark_as_parsed()
+    FLAGS.run_uri = 'test-uri'
     self.temp_dir = self.create_tempdir().full_path
     self.enter_context(
         mock.patch.object(
@@ -90,18 +93,25 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
   def _NewCluster(self, **spec_kwargs):
     spec_kwargs.setdefault('replicas_per_zone', self.mock_cluster.num_nodes)
     cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(
-        _Spec(**spec_kwargs), self.mock_cluster
+        _Spec(**spec_kwargs)
     )
+    cluster.SetContainerCluster(self.mock_cluster)
     cluster.SetVms({'clients': [self.mock_client_vm]})
     return cluster
 
   def testRegisteredForGcp(self):
     self.assertIs(
-        spanner_omni_cluster.GetSpannerOmniClusterClass('GCP'),
+        relational_db.GetRelationalDbClass(
+            'GCP',
+            relational_db.DeploymentType.KUBERNETES,
+            sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
+        ),
         gcp_spanner_omni_cluster.GcpSpannerOmniCluster,
     )
     self.assertIs(
-        spanner_omni_cluster_spec.GetSpannerOmniClusterSpecClass('GCP'),
+        relational_db_spec.GetRelationalDbSpecClass(
+            'GCP', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
+        ),
         gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec,
     )
 
@@ -149,9 +159,8 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
     )
     self.assertEqual(self.mock_gcloud_cmd.flags, {'format': 'gsutil'})
     self.mock_gcloud_cmd.Issue.assert_called_once_with(raise_on_failure=False)
-    cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(
-        omni_spec, self.mock_cluster
-    )
+    cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(omni_spec)
+    cluster.SetContainerCluster(self.mock_cluster)
     self.assertEqual(
         cluster._ExternalStorageCliArgs(), ['--gcs-bucket-name=bucket']
     )
@@ -320,9 +329,9 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
     gke_cluster.zone = 'us-central1-a,us-central1-b,us-central1-c'
     gke_cluster.num_nodes = 2
     cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(
-        _Spec(license_uri=_LICENSE_URI),
-        gke_cluster,
+        _Spec(license_uri=_LICENSE_URI)
     )
+    cluster.SetContainerCluster(gke_cluster)
     cluster.SetVms({'clients': [self.mock_client_vm]})
 
     cluster.CheckPrerequisites()

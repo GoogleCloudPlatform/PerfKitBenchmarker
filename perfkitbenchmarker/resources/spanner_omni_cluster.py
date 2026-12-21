@@ -46,13 +46,12 @@ from absl import flags
 from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import db_util
 from perfkitbenchmarker import errors
-from perfkitbenchmarker import resource
+from perfkitbenchmarker import kubernetes_relational_db
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.linux_packages import pgadapter
 from perfkitbenchmarker.resources import spanner_omni_cluster_spec
-from perfkitbenchmarker.resources.container_service import container_cluster
 from perfkitbenchmarker.resources.container_service import helm
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
@@ -355,7 +354,7 @@ class SpannerOmniPostgresQueryTools(
     self.Connect()
 
 
-class BaseSpannerOmniCluster(resource.BaseResource):
+class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
   """A multi-zone Spanner Omni cluster deployed on Kubernetes via Helm.
 
   Lifecycle:
@@ -388,8 +387,6 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     spanner_restored: True once the database has been restored from a backup.
   """
 
-  RESOURCE_TYPE = 'BaseSpannerOmniCluster'
-  REQUIRED_ATTRS = ['CLOUD']
   READY_TIMEOUT = _SPANNER_POD_WAIT_TIMEOUT_SEC
   POLL_INTERVAL = 10
 
@@ -402,12 +399,10 @@ class BaseSpannerOmniCluster(resource.BaseResource):
   def __init__(
       self,
       omni_spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec,
-      cluster: container_cluster.BaseContainerCluster,
   ):
-    super().__init__()
-    self.spec = omni_spec
-    self.container_cluster = cluster
-    self.client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
+    super().__init__(omni_spec)
+    self.spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec = omni_spec
+    self._client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
     self.database_name = omni_spec.database_name
     self.omni_version: str | None = omni_spec.version
     self.pod_endpoints: list[tuple[str, str]] = []
@@ -418,6 +413,14 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     self._ca_cert_pem: bytes | None = None
     self._bound_pv_names: list[str] = []
     self._client_vm_states: dict[str, _ClientVmState] = {}
+
+  @staticmethod
+  def GetDefaultEngineVersion(engine: str) -> str:
+    del engine
+    return 'default'
+
+  def GetDefaultPort(self) -> int:
+    return PGADAPTER_PORT
 
   def SetVms(
       self, vm_groups: dict[str, list[virtual_machine.BaseVirtualMachine]]
@@ -434,10 +437,12 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     client_vms = vm_groups.get(group_name)
     if not client_vms:
       raise errors.Config.InvalidValue(
-          f'spanner_omni_cluster requires the {group_name!r} vm_group.'
+          f'{type(self).__name__} requires the {group_name!r} vm_group.'
       )
-    self.client_vms_query_tools = [
-        SpannerOmniPostgresQueryTools(vm, self) for vm in client_vms
+    self.client_vms = list(client_vms)
+    self._client_vm = self.client_vms[0]
+    self._client_vms_query_tools = [
+        SpannerOmniPostgresQueryTools(vm, self) for vm in self.client_vms
     ]
 
   def _GetClientVmState(
@@ -446,19 +451,19 @@ class BaseSpannerOmniCluster(resource.BaseResource):
     return self._client_vm_states.setdefault(client_vm.name, _ClientVmState())
 
   @property
-  def client_vms(self) -> list[virtual_machine.BaseVirtualMachine]:
-    """Client VMs attached by `SetVms`."""
-    return [qt.vm for qt in self.client_vms_query_tools]
+  def client_vms_query_tools(self) -> list[sql_engine_utils.ISQLQueryTools]:
+    """Returns query tools for each client VM attached by `SetVms`."""
+    return list(self._client_vms_query_tools)
 
   @property
   def client_vm_query_tools(self) -> SpannerOmniPostgresQueryTools:
     """Returns query tools for the primary client VM (`relational_db` hook)."""
-    if not self.client_vms_query_tools:
+    if not self._client_vms_query_tools:
       raise errors.Resource.CreationError(
           'Spanner Omni cluster has no client VM; call SetVms(vm_groups)'
           ' before using it.'
       )
-    return self.client_vms_query_tools[0]
+    return self._client_vms_query_tools[0]
 
   @property
   def client_vm(self) -> virtual_machine.BaseVirtualMachine:
@@ -468,6 +473,14 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       errors.Resource.CreationError: If `SetVms` has not attached a client VM.
     """
     return self.client_vm_query_tools.vm
+
+  @client_vm.setter
+  def client_vm(self, client_vm: virtual_machine.BaseVirtualMachine) -> None:
+    self._client_vm = client_vm
+    self.client_vms = [client_vm, *self.client_vms[1:]]
+    self._client_vms_query_tools = [
+        SpannerOmniPostgresQueryTools(vm, self) for vm in self.client_vms
+    ]
 
   def __getstate__(self) -> dict[str, Any]:
     # Omit admin password and CA cert PEM so they are re-read from K8s Secrets
@@ -1362,11 +1375,14 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         *self._ExternalStorageCliArgs(),
     ])
 
-  def CreateDatabase(self, database_name: str) -> None:
+  def CreateDatabase(self, database_name: str) -> tuple[str, str]:
     """Creates a PostgreSQL-dialect database; an existing one is a no-op.
 
     Args:
       database_name: Name of the database to create.
+
+    Returns:
+      `(stdout, stderr)` of the Spanner Omni CLI command.
 
     Raises:
       errors.Resource.CreationError: If creation fails for any reason other
@@ -1379,15 +1395,15 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         timeout=600,
         retryable_exceptions=(errors.Resource.RetryableCreationError,),
     )
-    def _Create() -> None:
-      _, stderr, retcode = self._RunAuthenticatedCli([
+    def _Create() -> tuple[str, str]:
+      stdout, stderr, retcode = self._RunAuthenticatedCli([
           'databases',
           'create',
           database_name,
           f'--database-dialect={_DATABASE_DIALECT}',
       ])
       if retcode == 0 or _IsAlreadyExistsError(stderr):
-        return
+        return stdout, stderr
       if _IsRetryableCliError(stderr):
         raise errors.Resource.RetryableCreationError(
             'Transient error creating Spanner Omni database'
@@ -1398,7 +1414,7 @@ class BaseSpannerOmniCluster(resource.BaseResource):
       )
 
     try:
-      _Create()
+      return _Create()
     except vm_util.RetryError as e:
       raise errors.Resource.CreationError(
           f'Timed out creating Spanner Omni database {database_name!r}: {e}'
@@ -1882,12 +1898,3 @@ class BaseSpannerOmniCluster(resource.BaseResource):
         jvm_args=jvm_args,
         port=PGADAPTER_PORT,
     )
-
-
-def GetSpannerOmniClusterClass(
-    cloud: str,
-) -> type[BaseSpannerOmniCluster]:
-  """Returns the `BaseSpannerOmniCluster` subclass registered for `cloud`."""
-  return resource.GetResourceClass(  # pyrefly: ignore[bad-return]
-      BaseSpannerOmniCluster, CLOUD=cloud
-  )

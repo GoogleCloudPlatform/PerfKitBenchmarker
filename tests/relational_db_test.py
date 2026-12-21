@@ -199,6 +199,23 @@ class RelationalDbTest(pkb_common_test_case.PkbCommonTestCase):
     )
     self.assertFalse(k8s_spec.is_managed_db)
 
+  def test_spec_subclass_deployment_type_default(self):
+    class _K8sSpec(relational_db_spec.RelationalDbSpec):
+      DEPLOYMENT_TYPE = relational_db.DeploymentType.KUBERNETES
+
+    k8s_spec = _K8sSpec(
+        'test',
+        flag_values=FLAGS,
+        cloud='GCP',
+        engine='mysql',
+        db_spec={'GCP': {'machine_type': 'n1-standard-1'}},
+        db_disk_spec={'GCP': {'disk_size': 500}},
+    )
+    self.assertEqual(
+        k8s_spec.deployment_type, relational_db.DeploymentType.KUBERNETES
+    )
+    self.assertFalse(k8s_spec.is_managed_db)
+
   def test_get_resource_metadata_includes_deployment_type(self):
     k8s_spec = self._CreateSpec(
         deployment_type=relational_db.DeploymentType.KUBERNETES

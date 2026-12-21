@@ -79,8 +79,9 @@ cluster_boot:
           machine_type: n2-standard-32
           zone: us-central1-a
           project: my-project
-  spanner_omni_cluster:
+  relational_db:
     cloud: GCP
+    engine: spanner-omni-k8s-postgres
     database_name: benchbase
 """
 STATIC_VM_CONFIG = """
@@ -318,22 +319,27 @@ class ConstructSpannerTestCase(_BenchmarkSpecTestCase):
 
 class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
 
+  def setUp(self):
+    super().setUp()
+    FLAGS.run_uri = 'test-uri'
+
   def _CreateSpec(self):
     spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(SPANNER_OMNI_CONFIG)
     spec.ConstructVirtualMachines()
     spec.container_cluster = mock.create_autospec(
         container_cluster.BaseContainerCluster, instance=True, spec_set=True
     )
-    spec.ConstructSpannerOmniCluster()
+    spec.ConstructRelationalDb()
     return spec
 
   def testConstructSpannerOmniCluster(self):
     spec = self._CreateSpec()
 
-    cluster = spec.spanner_omni_cluster
+    cluster = spec.relational_db
     self.assertIsInstance(
         cluster, gcp_spanner_omni_cluster.GcpSpannerOmniCluster
     )
+    self.assertIs(cluster.container_cluster, spec.container_cluster)
     with self.assertRaises(errors.Resource.CreationError):
       _ = cluster.client_vm
     cluster.SetVms(spec.vm_groups)
@@ -341,39 +347,86 @@ class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
     self.assertEqual(cluster.database_name, 'benchbase')
     self.assertIn(cluster, spec.resources)
 
-  def testConstructSpannerOmniClusterRequiresClientVmGroup(self):
-    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
-        SPANNER_OMNI_CONFIG.replace('    clients:', '    loaders:')
-    )
-    spec.ConstructVirtualMachines()
-    spec.container_cluster = mock.create_autospec(
-        container_cluster.BaseContainerCluster, instance=True, spec_set=True
-    )
-
-    with self.assertRaisesRegex(
-        errors.Config.InvalidValue, "requires the 'clients' vm_group"
-    ):
-      spec.ConstructSpannerOmniCluster()
-
   def testConstructSpannerOmniClusterRejectsUnknownCloud(self):
     spec = self._CreateSpec()
-    spec.config.spanner_omni_cluster.cloud = 'UnknownOmniCloud'
+    spec.config.relational_db.cloud = 'UnknownOmniCloud'
     with mock.patch.object(providers, 'LoadProvider', autospec=True):
       with self.assertRaises(errors.Resource.SubclassNotFoundError):
-        spec.ConstructSpannerOmniCluster()
+        spec.ConstructRelationalDb()
 
-  def testConstructSpannerOmniClusterRequiresContainerCluster(self):
+  def testCheckPrerequisitesRequiresClientVmGroup(self):
+    for yaml_config in (
+        SPANNER_OMNI_CONFIG.replace('    clients:', '    loaders:'),
+        SPANNER_OMNI_CONFIG.replace(
+            '    clients:\n', '    clients:\n      vm_count: 0\n'
+        ),
+    ):
+      spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(yaml_config)
+      spec.ConstructVirtualMachines()
+      spec.container_cluster = mock.create_autospec(
+          container_cluster.BaseContainerCluster, instance=True, spec_set=True
+      )
+      spec.ConstructRelationalDb()
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue,
+          "GcpSpannerOmniCluster requires the 'clients' vm_group",
+      ):
+        spec.CheckPrerequisites()
+
+  def testCheckPrerequisitesWithoutRelationalDb(self):
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml('cluster_boot: {}')
+    self.assertIsNone(spec.relational_db)
+    spec.CheckPrerequisites()
+
+  def testCheckPrerequisitesAcceptsNestedRelationalDbClientVmGroup(self):
+    nested_config = """
+cluster_boot:
+  relational_db:
+    cloud: GCP
+    engine: spanner-omni-k8s-postgres
+    database_name: benchbase
+    license_uri: projects/my-project/secrets/my-secret/versions/latest
+    vm_groups:
+      clients:
+        vm_spec:
+          GCP:
+            machine_type: n2-standard-32
+            zone: us-central1-a
+            project: my-project
+"""
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(nested_config)
+    spec.ConstructVirtualMachines()
+    spec.container_cluster = mock.create_autospec(
+        container_cluster.BaseContainerCluster, instance=True, spec_set=False
+    )
+    spec.container_cluster.zones = ['us-central1-a']
+    spec.container_cluster.num_nodes = 1
+    spec.ConstructRelationalDb()
+    assert spec.relational_db is not None
+    with mock.patch.object(
+        spec.relational_db,
+        'CheckPrerequisites',
+        wraps=spec.relational_db.CheckPrerequisites,
+    ) as mock_check:
+      spec.CheckPrerequisites()
+    mock_check.assert_called_once_with()
+
+  def testCheckPrerequisitesRequiresContainerCluster(self):
     spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(SPANNER_OMNI_CONFIG)
     spec.ConstructVirtualMachines()
+    spec.ConstructRelationalDb()
     with self.assertRaisesRegex(
         errors.Config.InvalidValue,
-        'spanner_omni_cluster requires a container_cluster',
+        'GcpSpannerOmniCluster requires a container_cluster',
     ):
-      spec.ConstructSpannerOmniCluster()
+      spec.CheckPrerequisites()
 
-  def testProvisionAttachesClientVmToSpannerOmniCluster(self):
+  def testProvisionAttachesClientVmAndCreatesRelationalDb(self):
     spec = self._CreateSpec()
     with (
+        mock.patch.object(
+            spec.relational_db, 'Create', autospec=True
+        ) as mock_create,
         mock.patch.object(background_tasks, 'RunThreaded', autospec=True),
         mock.patch.object(
             benchmark_spec.vm_util, 'GenerateSSHConfig', autospec=True
@@ -381,24 +434,23 @@ class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
     ):
       spec.Provision()
 
-    self.assertIs(
-        spec.spanner_omni_cluster.client_vm, spec.vm_groups['clients'][0]
-    )
+    self.assertIs(spec.relational_db.client_vm, spec.vm_groups['clients'][0])
+    mock_create.assert_called_once_with(restore=False)
 
-  def testCheckPrerequisitesChecksSpannerOmniCluster(self):
+  def testCheckPrerequisitesChecksRelationalDb(self):
     spec = self._CreateSpec()
     with mock.patch.object(
-        spec.spanner_omni_cluster, 'CheckPrerequisites', autospec=True
+        spec.relational_db, 'CheckPrerequisites', autospec=True
     ) as mock_check:
       spec.CheckPrerequisites()
     mock_check.assert_called_once_with()
 
-  def testDeleteDeletesSpannerOmniClusterBeforeContainerCluster(self):
+  def testDeleteDeletesRelationalDbBeforeContainerCluster(self):
     spec = self._CreateSpec()
     call_order = mock.Mock()
     with (
         mock.patch.object(
-            spec.spanner_omni_cluster, 'Delete', autospec=True
+            spec.relational_db, 'Delete', autospec=True
         ) as mock_omni_delete,
         mock.patch.object(background_tasks, 'RunThreaded', autospec=True),
     ):

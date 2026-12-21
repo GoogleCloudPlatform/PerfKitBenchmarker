@@ -61,6 +61,15 @@ class BenchbaseBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
         benchbase_benchmark.BENCHMARK_NAME,
     )
 
+  @flagsaver.flagsaver(db_engine=sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES)
+  def test_prepare_spanner_omni_postgres_loads(self):
+    self.mock_benchmark_spec.relational_db.spanner_restored = False
+    benchbase_benchmark.Prepare(self.mock_benchmark_spec)
+    self.mock_vm.Install.assert_called_once_with('benchbase')
+    self.mock_create_config.assert_called_once_with(self.mock_vm)
+    self.assertIn('-P postgres', self.mock_vm.RemoteCommand.call_args[0][0])
+    self.mock_benchmark_spec.relational_db.RunDDLQuery.assert_called_once()
+
   @flagsaver.flagsaver(db_engine=sql_engine_utils.SPANNER_POSTGRES)
   def test_prepare_spanner_postgres_loads(self):
     self.mock_benchmark_spec.relational_db.spanner_restored = False

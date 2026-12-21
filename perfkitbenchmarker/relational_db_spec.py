@@ -67,6 +67,7 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
 
   SPEC_TYPE = 'RelationalDbSpec'
   SPEC_ATTRS = ['CLOUD', 'ENGINE']
+  DEPLOYMENT_TYPE: DeploymentType | None = None
 
   cloud: str
   engine: str
@@ -85,11 +86,14 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
   def __init__(self, component_full_name, flag_values=None, **kwargs):
     super().__init__(component_full_name, flag_values=flag_values, **kwargs)
     if self.deployment_type is None:
-      self.deployment_type = (
-          DeploymentType.MANAGED_DB
-          if self.is_managed_db is None or self.is_managed_db
-          else DeploymentType.IAAS
-      )
+      if self.DEPLOYMENT_TYPE is not None:
+        self.deployment_type = self.DEPLOYMENT_TYPE
+      else:
+        self.deployment_type = (
+            DeploymentType.MANAGED_DB
+            if self.is_managed_db is None or self.is_managed_db
+            else DeploymentType.IAAS
+        )
     else:
       self.deployment_type = DeploymentType(self.deployment_type)
 

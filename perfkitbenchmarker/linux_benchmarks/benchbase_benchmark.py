@@ -141,16 +141,12 @@ def PrepareDb(benchmark_spec: bm_spec.BenchmarkSpec, db: Any) -> None:
       FLAGS.db_engine == sql_engine_utils.AURORA_DSQL_POSTGRES
       and _RECOVERY_POINT_ARN.value is None
   )
-  spanner_create_from_raw: bool = (
-      FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES
-      and not getattr(db, 'spanner_restored', False)
+  is_spanner_postgres = benchbase.IsSpannerPostgres(FLAGS.db_engine)
+  spanner_create_from_raw: bool = is_spanner_postgres and not getattr(
+      db, 'spanner_restored', False
   )
   if dsql_create_from_raw or spanner_create_from_raw:
-    profile: str = (
-        'postgres'
-        if FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES
-        else 'auroradsql'
-    )
+    profile: str = 'postgres' if is_spanner_postgres else 'auroradsql'
     load_command: str = (
         f'source /etc/profile.d/maven.sh && cd {benchbase.BENCHBASE_DIR} && mvn'
         f' clean compile exec:java -P {profile} -Dexec.args="-b tpcc -c'
@@ -159,7 +155,7 @@ def PrepareDb(benchmark_spec: bm_spec.BenchmarkSpec, db: Any) -> None:
     )
     client_vm.RemoteCommand(load_command)
 
-  if FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES:
+  if is_spanner_postgres:
     db.RunDDLQuery(
         'ANALYZE;', timeout=_SPANNER_ANALYZE_TIMEOUT, async_proc=True
     )
@@ -206,7 +202,7 @@ def RunDb(
   client_vm = benchmark_spec.vms[0]
   profile: str = (
       'postgres'
-      if FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES
+      if benchbase.IsSpannerPostgres(FLAGS.db_engine)
       else 'auroradsql'
   )
   run_command: str = (

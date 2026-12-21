@@ -112,6 +112,15 @@ _BENCHBASE_USE_FOREIGN_KEY = flags.DEFINE_bool(
 )
 
 
+def IsSpannerPostgres(db_engine: str | None) -> bool:
+  """Returns True if `db_engine` maps to the Spanner PostgreSQL dialect."""
+  return (
+      bool(db_engine)
+      and sql_engine_utils.GetDbEngineType(db_engine)
+      == sql_engine_utils.SPANNER_POSTGRES
+  )
+
+
 def Install(vm: virtual_machine.BaseVirtualMachine) -> None:
   """Clones the appropriate Benchbase git repository onto the VM.
 
@@ -125,7 +134,7 @@ def Install(vm: virtual_machine.BaseVirtualMachine) -> None:
   git_repo = _BENCHBASE_REPO_URL.value
   vm.RemoteCommand(f'git clone {git_repo} {BENCHBASE_DIR}')
 
-  if FLAGS.db_engine == sql_engine_utils.SPANNER_POSTGRES:
+  if IsSpannerPostgres(FLAGS.db_engine):
     logging.info(
         'benchbase_use_foreign_key: %s', _BENCHBASE_USE_FOREIGN_KEY.value
     )
@@ -154,7 +163,7 @@ def _GetJdbcUrl() -> str:
     errors.Config.InvalidValue: If the db_engine is not supported.
   """
   db_engine: str = FLAGS.db_engine
-  if db_engine == sql_engine_utils.SPANNER_POSTGRES:
+  if IsSpannerPostgres(db_engine):
     return 'jdbc:postgresql://localhost:5432/benchbase?sslmode=disable&amp;ApplicationName=tpcc&amp;reWriteBatchedInserts=true&amp;options=-c%20spanner.support_drop_cascade=true'
   elif db_engine == sql_engine_utils.AURORA_DSQL_POSTGRES:
     return 'jdbc:postgresql://localhost:5432/postgres?sslmode=require&amp;ApplicationName=tpcc&amp;reWriteBatchedInserts=true'

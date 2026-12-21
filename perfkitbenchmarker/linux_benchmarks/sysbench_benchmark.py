@@ -666,7 +666,7 @@ def _GetDatabaseSize(db):
   # Spanner doesn't yet support pg_database_size.
   # See https://cloud.google.com/spanner/quotas#instance_limits. Spanner
   # supports 4TB per node, so use that number for now.
-  elif db_engine_type == sql_engine_utils.SPANNER_POSTGRES:
+  elif db.spec.engine == sql_engine_utils.SPANNER_POSTGRES:
     size_mb = 4096000 * db.nodes
   else:
     raise errors.Benchmarks.RunError(

@@ -13,10 +13,11 @@
 # limitations under the License.
 """Spec and flags for a Spanner Omni cluster on Kubernetes.
 
-Decoded from the `spanner_omni_cluster:` block of a BENCHMARK_CONFIG, e.g.:
+Decoded from the `relational_db:` block of a BENCHMARK_CONFIG, e.g.:
 
-  spanner_omni_cluster:
+  relational_db:
     cloud: GCP
+    engine: spanner-omni-k8s-postgres
     database_name: benchbase
     replicas_per_zone: 3
 
@@ -27,8 +28,8 @@ Most options can be overridden by the matching `--spanner_omni_*` flag (and
 from typing import Any
 
 from absl import flags
+from perfkitbenchmarker import kubernetes_relational_db_spec
 from perfkitbenchmarker.configs import option_decoders
-from perfkitbenchmarker.configs import spec
 
 FLAGS = flags.FLAGS
 
@@ -138,12 +139,13 @@ _DEFAULT_NONE_STRING = (
 )
 
 
-class SpannerOmniClusterSpec(spec.BaseSpec):
+class SpannerOmniClusterSpec(
+    kubernetes_relational_db_spec.KubernetesRelationalDbSpec
+):
   """Configurable options of a Spanner Omni cluster.
 
-  Provider-specific options live in subclasses registered with a `CLOUD`
-  attribute (e.g. `GcpSpannerOmniClusterSpec`); see
-  `GetSpannerOmniClusterSpecClass`.
+  Provider-specific options live in subclasses registered with `CLOUD` and
+  `ENGINE` attributes (e.g. `GcpSpannerOmniClusterSpec`).
 
   Attributes:
     cloud: Cloud provider hosting the Kubernetes cluster (selects the
@@ -172,9 +174,6 @@ class SpannerOmniClusterSpec(spec.BaseSpec):
       path).
   """
 
-  SPEC_TYPE = 'SpannerOmniClusterSpec'
-  CLOUD = None
-
   def __init__(
       self,
       component_full_name: str,
@@ -182,7 +181,6 @@ class SpannerOmniClusterSpec(spec.BaseSpec):
       **kwargs: Any,
   ):
     self.cloud: str
-    self.client_vm_group: str
     self.database_name: str
     self.zones: list[str] | None
     self.replicas_per_zone: int | None
@@ -203,11 +201,6 @@ class SpannerOmniClusterSpec(spec.BaseSpec):
   def _GetOptionDecoderConstructions(cls) -> dict[str, Any]:
     result = super()._GetOptionDecoderConstructions()
     result.update({
-        'cloud': (option_decoders.StringDecoder, {'default': None}),
-        'client_vm_group': (
-            option_decoders.StringDecoder,
-            {'default': 'clients'},
-        ),
         'database_name': (option_decoders.StringDecoder, {'default': 'omni'}),
         'zones': (
             option_decoders.ListDecoder,
@@ -260,19 +253,8 @@ class SpannerOmniClusterSpec(spec.BaseSpec):
   def _ApplyFlags(
       cls, config_values: dict[str, Any], flag_values: flags.FlagValues
   ) -> None:
-    """Applies `--spanner_omni_*` flag overrides and the `--cloud` default."""
+    """Applies `--spanner_omni_*` flag overrides."""
     super()._ApplyFlags(config_values, flag_values)
-    if flag_values['cloud'].present or 'cloud' not in config_values:
-      config_values['cloud'] = flag_values.cloud
     for option, flag in _FLAG_OVERRIDES.items():
       if flag_values[flag.name].present:
         config_values[option] = flag_values[flag.name].value
-
-
-def GetSpannerOmniClusterSpecClass(
-    cloud: str | None,
-) -> type[SpannerOmniClusterSpec]:
-  """Returns the spec class registered for `cloud` (or the base spec)."""
-  return spec.GetSpecClass(  # pyrefly: ignore[bad-return]
-      SpannerOmniClusterSpec, CLOUD=cloud
-  )

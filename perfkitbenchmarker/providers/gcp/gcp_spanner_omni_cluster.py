@@ -31,6 +31,7 @@ from typing import Any
 from absl import flags
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.providers.gcp import util as gcp_util
 from perfkitbenchmarker.resources import spanner_omni_cluster
@@ -65,6 +66,7 @@ class GcpSpannerOmniClusterSpec(
   """
 
   CLOUD = provider_info.GCP
+  ENGINE = [sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES]
 
   def __init__(
       self,
@@ -146,6 +148,7 @@ class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
   """Spanner Omni on GKE."""
 
   CLOUD = provider_info.GCP
+  ENGINE = sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
   HELM_PLATFORM = 'gke'
   STORAGE_CLASS = 'hyperdisk-balanced-rwo'
 
