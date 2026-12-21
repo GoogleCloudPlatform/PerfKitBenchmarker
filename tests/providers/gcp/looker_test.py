@@ -18,11 +18,11 @@ from unittest import mock
 from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker.linux_benchmarks import edw_conversational_analytics_benchmark  # pylint: disable=unused-import
 from perfkitbenchmarker.providers.gcp import looker
+from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
 FLAGS = flags.FLAGS

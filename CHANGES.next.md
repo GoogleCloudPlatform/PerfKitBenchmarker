@@ -146,6 +146,7 @@
     sizes the backend young generation itself. This lowers `critical_jOPS`
     run-to-run variation but shifts its baseline down by about 4%. Only
     `--specjbb_gc_type=parallel` still sets `-Xmn`.
+-   Move & refactor EDW resources to their own directory.
 
 ### New features:
 

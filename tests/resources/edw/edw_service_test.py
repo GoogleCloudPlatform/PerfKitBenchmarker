@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for edw_service.py."""
 
 import builtins
 import copy
@@ -21,8 +20,8 @@ from unittest import mock
 from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker.configs import benchmark_config_spec
+from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
 _CLUSTER_PARAMETER_GROUP = 'fake_redshift_cluster_parameter_group'

@@ -27,10 +27,10 @@ import shlex
 from typing import Any, Union, override
 from absl import flags
 from perfkitbenchmarker import data
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
 

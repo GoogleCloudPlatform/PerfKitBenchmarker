@@ -58,12 +58,12 @@ from absl import flags
 from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import benchmark_spec
 from perfkitbenchmarker import configs
-from perfkitbenchmarker import edw_service
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import sample
 from perfkitbenchmarker.configs import benchmark_config_spec as pkb_benchmark_config_spec
 from perfkitbenchmarker.providers.gcp import bigquery
 from perfkitbenchmarker.providers.snowflake import snowflake
+from perfkitbenchmarker.resources.edw import edw_service
 
 
 BENCHMARK_NAME = "edw_index_ingestion_benchmark"
