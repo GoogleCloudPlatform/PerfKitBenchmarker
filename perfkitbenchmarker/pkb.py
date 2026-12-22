@@ -1394,8 +1394,15 @@ def _GetMachineTypes(spec: bm_spec.BenchmarkSpec) -> list[str]:
   for vm_group_spec in spec.vms_to_boot.values():
     if isinstance(vm_group_spec.vm_spec.machine_type, str):
       results.add(vm_group_spec.vm_spec.machine_type)
-  cluster_spec = spec.config.container_cluster
-  if cluster_spec:
+  cluster_specs = []
+  if spec.config.container_cluster is not None:
+    cluster_specs.append(spec.config.container_cluster)
+  if (
+      spec.config.relational_db is not None
+      and spec.config.relational_db.container_cluster is not None
+  ):
+    cluster_specs.append(spec.config.relational_db.container_cluster)
+  for cluster_spec in cluster_specs:
     if isinstance(cluster_spec.vm_spec.machine_type, str):
       results.add(cluster_spec.vm_spec.machine_type)
     for nodepool_spec in cluster_spec.nodepools.values():

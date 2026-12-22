@@ -43,6 +43,7 @@ from perfkitbenchmarker.providers.gcp import google_kubernetes_engine
 from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db_spec
 from perfkitbenchmarker.resources.container_service import container
+from perfkitbenchmarker.resources.container_service import container_cluster
 from perfkitbenchmarker.resources.container_service import helm
 from perfkitbenchmarker.resources.container_service import kubectl
 from tests import pkb_common_test_case
@@ -167,6 +168,11 @@ class SpannerOmniKubernetesRelationalDbTestBase(
     FLAGS.kubeconfig = '/tmp/kubeconfig'
     self.mock_cluster = mock.create_autospec(
         google_kubernetes_engine.BaseGkeCluster, instance=True
+    )
+    self.mock_cluster.user_managed = False
+    self.mock_cluster.deleted = False
+    self.mock_cluster.Delete.side_effect = lambda: setattr(
+        self.mock_cluster, 'deleted', True
     )
     self.mock_cluster.zones = _ZONES.split(',')
     self.mock_cluster.zone = _ZONES
@@ -1162,10 +1168,134 @@ class LifecycleTest(SpannerOmniKubernetesRelationalDbTestBase):
     )
 
     cluster.Delete()
+    cluster.Delete()
 
     self.assertTrue(cluster.deleted)
     self.assertIsNotNone(cluster.delete_end_time)
     mock_get_metadata.assert_called_once_with()
+    self.mock_helm.assert_called_once()
+
+  def testOwnedContainerClusterCreatedMetadataAndDeletedEvenIfDbFails(self):
+    spec = _Spec(
+        container_cluster={
+            'type': 'Kubernetes',
+            'vm_count': 1,
+            'vm_spec': {provider_info.UNIT_TEST: {}},
+        }
+    )
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(return_value=self.mock_cluster),
+    ):
+      cluster = FakeSpannerOmniKubernetesRelationalDb(spec)
+    cluster.SetVms({'clients': [self.mock_client_vm]})
+    self.assertTrue(cluster.has_container_cluster)
+    self.assertIs(cluster.container_cluster, self.mock_cluster)
+
+    self.assertEqual(
+        cluster.GetResourceMetadata()['container_cluster_cluster'], 'k8s'
+    )
+
+    with (
+        mock.patch.object(
+            cluster, '_EnsureNamespaceExists', autospec=True
+        ),
+        mock.patch.object(
+            cluster, '_ConfigureTlsCertificatesAndSecrets', autospec=True
+        ),
+        mock.patch.object(
+            cluster, '_CreateAdminPasswordSecret', autospec=True
+        ),
+        mock.patch.object(
+            spanner_omni_kubernetes_relational_db,
+            'ResolveLatestOmniReleaseVersion',
+            return_value='2026.r5',
+        ),
+    ):
+      cluster._CreateDependencies()
+    self.mock_cluster.Create.assert_called_once_with()
+
+    # Even when DB creation never finished (`created=False`), `Delete()` must
+    # still tear down the owned container cluster once and be idempotent.
+    self.assertFalse(cluster.created)
+    cluster.Delete()
+    cluster.Delete()
+    self.assertTrue(cluster.deleted)
+    self.mock_cluster.DeleteServices.assert_called_once_with()
+    self.mock_cluster.DeleteContainers.assert_called_once_with()
+    self.mock_cluster.Delete.assert_called_once_with()
+
+  def testUncreatedDeleteKeepsDeletedFalseOnTransientDependencyFailure(self):
+    spec = _Spec(
+        container_cluster={
+            'type': 'Kubernetes',
+            'vm_count': 1,
+            'vm_spec': {provider_info.UNIT_TEST: {}},
+        }
+    )
+    attempts = []
+
+    def _DeleteWithTransientError():
+      attempts.append(1)
+      if len(attempts) == 1:
+        raise errors.Resource.RetryableDeletionError('transient error')
+      self.mock_cluster.deleted = True
+
+    self.mock_cluster.created = False
+    self.mock_cluster.Delete.side_effect = _DeleteWithTransientError
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(return_value=self.mock_cluster),
+    ):
+      cluster = FakeSpannerOmniKubernetesRelationalDb(spec)
+
+    with self.assertRaisesRegex(
+        errors.Resource.RetryableDeletionError, 'transient error'
+    ):
+      cluster.Delete()
+    self.assertFalse(cluster.deleted)
+
+    cluster.Delete()
+    self.assertTrue(cluster.deleted)
+    self.assertEqual(self.mock_cluster.Delete.call_count, 2)
+
+  def testCreatedDeleteRetriesOwnedClusterAfterTransientFailure(self):
+    self.mock_run_kubectl.return_value = ('', '', 0)
+    spec = _Spec(
+        container_cluster={
+            'type': 'Kubernetes',
+            'vm_count': 1,
+            'vm_spec': {provider_info.UNIT_TEST: {}},
+        }
+    )
+    attempts = []
+
+    def _DeleteWithTransientError():
+      attempts.append(1)
+      if len(attempts) == 1:
+        raise errors.Resource.RetryableDeletionError('transient error')
+      self.mock_cluster.deleted = True
+
+    self.mock_cluster.Delete.side_effect = _DeleteWithTransientError
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(return_value=self.mock_cluster),
+    ):
+      cluster = FakeSpannerOmniKubernetesRelationalDb(spec)
+    cluster.SetVms({'clients': [self.mock_client_vm]})
+    cluster.created = True
+
+    with self.assertRaisesRegex(
+        errors.Resource.RetryableDeletionError, 'transient error'
+    ):
+      cluster.Delete()
+    self.assertTrue(cluster.deleted)
+
+    cluster.Delete()
+    self.assertEqual(self.mock_cluster.Delete.call_count, 2)
     self.mock_helm.assert_called_once()
 
   def testEnsureNamespaceExistsRaisesOnUnexpectedError(self):

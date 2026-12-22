@@ -62,6 +62,8 @@ class KubernetesCluster(container_cluster.BaseContainerCluster):
     super().Delete(freeze)
 
   def _PreDelete(self):
+    if not self.created:
+      return
     _DeleteAllFromDefaultNamespace()
 
   def _Delete(self):

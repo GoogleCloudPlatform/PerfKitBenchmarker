@@ -25,6 +25,7 @@ from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import providers
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine_spec
+from perfkitbenchmarker.configs import container_spec
 from perfkitbenchmarker.configs import freeze_restore_spec
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.configs import spec
@@ -63,6 +64,9 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
     db_tier: Specifies what tier the database is in.
     db_disk_spec: disk.BaseDiskSpec: Configurable disk options.
     db_spec: virtual_machine_spec.BaseVmSpec: Configurable VM options.
+    container_cluster: Optional Kubernetes `ContainerClusterSpec` when
+      `deployment_type` is `kubernetes` (dropped for non-Kubernetes
+      deployments).
   """
 
   SPEC_TYPE = 'RelationalDbSpec'
@@ -80,6 +84,7 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
   db_tier: str
   db_disk_spec: disk.BaseDiskSpec
   db_spec: virtual_machine_spec.BaseVmSpec
+  container_cluster: container_spec.ContainerClusterSpec | None
   load_machine_type: str
   family: str
 
@@ -96,6 +101,15 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
         )
     else:
       self.deployment_type = DeploymentType(self.deployment_type)
+      if (
+          self.DEPLOYMENT_TYPE is not None
+          and self.deployment_type != self.DEPLOYMENT_TYPE
+      ):
+        raise errors.Config.InvalidValue(
+            f'Conflicting deployment_type={str(self.deployment_type)!r} for'
+            f' {type(self).__name__} (requires'
+            f' {str(self.DEPLOYMENT_TYPE)!r}).'
+        )
 
     expected_managed = self.deployment_type == DeploymentType.MANAGED_DB
     if (
@@ -206,6 +220,10 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
         'db_tier': (option_decoders.StringDecoder, {'default': None}),
         'db_spec': (spec.PerCloudConfigDecoder, {}),
         'db_disk_spec': (spec.PerCloudConfigDecoder, {}),
+        'container_cluster': (
+            container_spec.ContainerClusterSpecDecoder,
+            _NONE_OK,
+        ),
         'vm_groups': (vm_group_decoders.VmGroupsDecoder, {'default': {}}),
         'db_flags': (
             option_decoders.ListDecoder,
@@ -270,6 +288,17 @@ class RelationalDbSpec(freeze_restore_spec.FreezeRestoreSpec):
 
     if flag_values['cloud'].present or 'cloud' not in config_values:
       config_values['cloud'] = flag_values.cloud
+
+    effective_dt = config_values.get('deployment_type')
+    if effective_dt is None:
+      effective_dt = cls.DEPLOYMENT_TYPE
+    is_kubernetes = effective_dt == DeploymentType.KUBERNETES
+    if not is_kubernetes:
+      config_values.pop('container_cluster', None)
+    elif isinstance(config_values.get('container_cluster'), dict):
+      cluster_cfg = dict(config_values['container_cluster'])
+      cluster_cfg.setdefault('cloud', config_values['cloud'])
+      config_values['container_cluster'] = cluster_cfg
     if flag_values['db_engine'].present:
       config_values['engine'] = flag_values.db_engine
     if flag_values['db_engine_version'].present:

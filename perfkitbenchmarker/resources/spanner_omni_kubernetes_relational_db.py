@@ -664,9 +664,10 @@ class SpannerOmniKubernetesRelationalDb(
   # ---------------------------------------------------------------------------
 
   def _CreateDependencies(self) -> None:
-    """Creates the namespace, TLS and admin password Secrets."""
+    """Creates owned cluster (if any), namespace, TLS and admin Secrets."""
     _ = self.client_vm  # Raises if `SetVms` has not attached one.
     self._ValidateTopology()
+    super()._CreateDependencies()
     self.omni_version = ResolveLatestOmniReleaseVersion(self.spec.version)
     self._EnsureNamespaceExists()
     self._ConfigureTlsCertificatesAndSecrets()
@@ -791,13 +792,18 @@ class SpannerOmniKubernetesRelationalDb(
     )
 
   def Delete(self, freeze: bool = False) -> None:
-    """Deletes Spanner Omni, skipping teardown if creation never succeeded."""
+    """Deletes Spanner Omni, skipping DB teardown if creation never succeeded."""
     if self.user_managed:
       return
-    if not self.created:
-      # BaseResource.Delete() calls GetResourceMetadata() before checking
-      # self.created, which asserts client VMs were attached via SetVms().
-      self.deleted = True
+    if not self.created or self.deleted:
+      if not self.deleted or (
+          self._manages_container_cluster and not self._owned_cluster_deleted
+      ):
+        # BaseResource.Delete() calls GetResourceMetadata() before checking
+        # self.created (which asserts client VMs were attached via SetVms()),
+        # and sets self.deleted = True before calling _DeleteDependencies().
+        self._DeleteDependencies()
+        self.deleted = True
       return
     super().Delete(freeze=freeze)
 
@@ -953,6 +959,7 @@ class SpannerOmniKubernetesRelationalDb(
     metadata.update(
         {k: v for k, v in optional_metadata.items() if v is not None}
     )
+    metadata.update(self._GetOwnedContainerClusterMetadata())
     return metadata
 
   # ---------------------------------------------------------------------------

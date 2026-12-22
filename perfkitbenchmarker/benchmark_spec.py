@@ -381,20 +381,9 @@ class BenchmarkSpec:
     """Create the container cluster."""
     if self.config.container_cluster is None:
       return
-    if FLAGS.zone or FLAGS.zones:
-      zone = (FLAGS.zone or FLAGS.zones)[0]
-      self.config.container_cluster.vm_spec.zone = zone
-      for nodepool_spec in self.config.container_cluster.nodepools.values():
-        nodepool_spec.vm_spec.zone = zone
-
-    cloud = self.config.container_cluster.cloud
-    cluster_type = self.config.container_cluster.type
-    providers.LoadProvider(cloud)
-    container_cluster_class = container_cluster.GetContainerClusterClass(
-        cloud, cluster_type
-    )
-    self.container_cluster = container_cluster_class(
-        self.config.container_cluster  # pyrefly: ignore[bad-argument-type]
+    self.container_cluster = container_cluster.ConstructContainerCluster(
+        self.config.container_cluster,  # pyrefly: ignore[bad-argument-type]
+        load_provider=providers.LoadProvider,
     )
 
     if self.container_registry:
@@ -518,16 +507,20 @@ class BenchmarkSpec:
       self.config.relational_db.engine_version = (  # pyrefly: ignore[missing-attribute]
           relational_db_class.GetDefaultEngineVersion(engine)
       )
-    self.relational_db = relational_db_class(
-        self.config.relational_db
-    )
+    db = relational_db_class(self.config.relational_db)
     # ^Disabled as BaseRelationalDb is abstract & therefore not instantiatable.
-    if isinstance(
-        self.relational_db, kubernetes_relational_db.KubernetesRelationalDb
-    ):
-      if self.container_cluster:
-        self.relational_db.SetContainerCluster(self.container_cluster)
-      self.relational_db.SetVmsToBoot(self.vms_to_boot)
+    if isinstance(db, kubernetes_relational_db.KubernetesRelationalDb):
+      if self.container_cluster is not None:
+        if db.has_container_cluster:
+          raise errors.Config.InvalidValue(
+              'Cannot configure both a top-level container_cluster and'
+              ' relational_db.container_cluster: PKB shares a single global'
+              ' FLAGS.kubeconfig across clusters until per-cluster kubeconfig'
+              ' isolation exists.'
+          )
+        db.SetContainerCluster(self.container_cluster)
+      db.SetVmsToBoot(self.vms_to_boot)
+    self.relational_db = db
     self.resources.append(self.relational_db)
 
   def ConstructNonRelationalDb(self) -> None:

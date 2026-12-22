@@ -2,7 +2,7 @@
 
 import collections
 import itertools
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 from absl import flags
 from perfkitbenchmarker import errors
@@ -363,3 +363,30 @@ def GetContainerClusterClass(
   return resource.GetResourceClass(
       BaseContainerCluster, CLOUD=cloud, CLUSTER_TYPE=cluster_type
   )
+
+
+def ConstructContainerCluster(
+    cluster_spec: container_spec_lib.ContainerClusterSpec,
+    load_provider: Callable[[str], Any],
+) -> BaseContainerCluster:
+  """Applies CLI zone overrides and constructs a container cluster.
+
+  Args:
+    cluster_spec: Decoded container cluster specification.
+    load_provider: Callback (typically `providers.LoadProvider`) invoked with
+      `cluster_spec.cloud` before resolving the cluster class, avoiding a
+      circular dependency on `providers`.
+
+  Returns:
+    Constructed `BaseContainerCluster` instance for `cluster_spec`.
+  """
+  if FLAGS.zone or FLAGS.zones:
+    zone = (FLAGS.zone or FLAGS.zones)[0]
+    cluster_spec.vm_spec.zone = zone
+    for nodepool_spec in cluster_spec.nodepools.values():
+      nodepool_spec.vm_spec.zone = zone
+  load_provider(cluster_spec.cloud)
+  cluster_class = GetContainerClusterClass(
+      cluster_spec.cloud, cluster_spec.type
+  )
+  return cluster_class(cluster_spec)

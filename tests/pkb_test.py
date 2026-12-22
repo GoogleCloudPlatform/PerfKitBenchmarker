@@ -1316,6 +1316,64 @@ class TestRunBenchmarks(pkb_common_test_case.PkbCommonTestCase):
     )
     self.assertEqual(pkb._GetMachineTypes(test_spec), [])
 
+  def testGetMachineTypesIncludesNestedRelationalDbContainerCluster(self):
+    yaml_config = textwrap.dedent("""
+        cluster_boot:
+          relational_db:
+            cloud: GCP
+            engine: spanner-omni-k8s-postgres
+            container_cluster:
+              type: Kubernetes
+              vm_count: 3
+              vm_spec:
+                GCP:
+                  machine_type: c4-standard-8
+                  zone: us-east5-b
+            vm_groups:
+              clients:
+                vm_spec:
+                  GCP:
+                    machine_type: n2-standard-8
+                    zone: us-east5-b
+        """)
+    test_spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
+        yaml_config, 'cluster_boot'
+    )
+    self.assertEqual(
+        pkb._GetMachineTypes(test_spec),
+        ['c4-standard-8', 'n2-standard-8'],
+    )
+
+  def testGetMachineTypesIncludesBothTopLevelAndNestedContainerClusters(self):
+    yaml_config = textwrap.dedent("""
+        cluster_boot:
+          container_cluster:
+            cloud: GCP
+            type: Kubernetes
+            vm_count: 1
+            vm_spec:
+              GCP:
+                machine_type: n2-standard-4
+                zone: us-east5-b
+          relational_db:
+            cloud: GCP
+            engine: spanner-omni-k8s-postgres
+            container_cluster:
+              type: Kubernetes
+              vm_count: 3
+              vm_spec:
+                GCP:
+                  machine_type: c4-standard-8
+                  zone: us-east5-b
+        """)
+    test_spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
+        yaml_config, 'cluster_boot'
+    )
+    self.assertEqual(
+        pkb._GetMachineTypes(test_spec),
+        ['c4-standard-8', 'n2-standard-4'],
+    )
+
   @flagsaver.flagsaver(zone=['zone_1'], smart_capacity_retry=True, retries=1)
   def testSmartCapacityRetryWithoutMachineTypesUsesAllZones(self):
     test_spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml()

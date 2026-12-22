@@ -425,6 +425,159 @@ cluster_boot:
     ):
       spec.CheckPrerequisites()
 
+  def testNestedContainerClusterOwnedByRelationalDb(self):
+    nested_config = """
+cluster_boot:
+  relational_db:
+    cloud: GCP
+    engine: spanner-omni-k8s-postgres
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-8
+          zone: us-central1-a
+          project: my-project
+    vm_groups:
+      clients:
+        vm_spec:
+          GCP:
+            machine_type: n2-standard-32
+            zone: us-central1-a
+            project: my-project
+"""
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(nested_config)
+    self.assertIsNone(spec.config.container_cluster)
+    assert spec.config.relational_db is not None
+    cluster_spec = spec.config.relational_db.container_cluster
+    self.assertIsNotNone(cluster_spec)
+    assert cluster_spec is not None
+    self.assertEqual(cluster_spec.cloud, 'GCP')
+    self.assertEqual(cluster_spec.vm_spec.machine_type, 'c4-standard-8')
+
+    fake_cluster = mock.create_autospec(
+        container_cluster.BaseContainerCluster, instance=True, spec_set=True
+    )
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(return_value=fake_cluster),
+    ):
+      spec.ConstructContainerCluster()
+      spec.ConstructRelationalDb()
+    self.assertIsNone(spec.container_cluster)
+    assert spec.relational_db is not None
+    self.assertIs(spec.relational_db.container_cluster, fake_cluster)
+
+  def testNestedContainerClusterDroppedForNonKubernetes(self):
+    managed_config = """
+cluster_boot:
+  relational_db:
+    cloud: GCP
+    engine: postgres
+    db_spec:
+      GCP:
+        machine_type:
+          cpus: 2
+          memory: 8GiB
+        zone: us-central1-a
+    db_disk_spec:
+      GCP:
+        disk_size: 10
+        disk_type: pd-ssd
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        AWS:
+          machine_type: should-not-be-decoded
+"""
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(managed_config)
+    self.assertIsNone(spec.config.container_cluster)
+    assert spec.config.relational_db is not None
+    self.assertIsNone(spec.config.relational_db.container_cluster)
+
+  def testTopLevelAndNestedContainerClustersConflictRaises(self):
+    both_config = """
+cluster_boot:
+  container_cluster:
+    cloud: GCP
+    type: Kubernetes
+    vm_count: 1
+    vm_spec:
+      GCP:
+        machine_type: n2-standard-4
+        zone: us-central1-a
+        project: my-project
+  relational_db:
+    cloud: GCP
+    engine: spanner-omni-k8s-postgres
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-8
+          zone: us-central1-a
+          project: my-project
+"""
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(both_config)
+    top_cluster = mock.create_autospec(
+        container_cluster.BaseContainerCluster, instance=True, spec_set=True
+    )
+    db_cluster = mock.create_autospec(
+        container_cluster.BaseContainerCluster, instance=True, spec_set=True
+    )
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(side_effect=[top_cluster, db_cluster]),
+    ):
+      spec.ConstructContainerCluster()
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue, 'FLAGS.kubeconfig'
+      ):
+        spec.ConstructRelationalDb()
+    self.assertIsNone(spec.relational_db)
+    collector = pkb.publisher.SampleCollector()
+    with mock.patch.object(
+        collector, 'PublishSamples', autospec=True
+    ) as mock_publish:
+      pkb.PublishFailedRunSample(spec, 'conflict', 'provision', collector)
+    mock_publish.assert_called_once_with()
+
+  def testSharedTopLevelClusterAttachedWhenRelationalDbHasNoCluster(self):
+    shared_config = """
+cluster_boot:
+  container_cluster:
+    cloud: GCP
+    type: Kubernetes
+    vm_count: 1
+    vm_spec:
+      GCP:
+        machine_type: n2-standard-4
+        zone: us-central1-a
+        project: my-project
+  relational_db:
+    cloud: GCP
+    engine: spanner-omni-k8s-postgres
+"""
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(shared_config)
+    top_cluster = mock.create_autospec(
+        container_cluster.BaseContainerCluster, instance=True, spec_set=True
+    )
+    with mock.patch.object(
+        container_cluster,
+        'GetContainerClusterClass',
+        return_value=mock.Mock(return_value=top_cluster),
+    ):
+      spec.ConstructContainerCluster()
+      spec.ConstructRelationalDb()
+    self.assertIs(spec.container_cluster, top_cluster)
+    assert spec.relational_db is not None
+    self.assertIs(spec.relational_db.container_cluster, top_cluster)
+
   def testProvisionAttachesClientVmAndCreatesRelationalDb(self):
     spec = self._CreateSpec()
     with (

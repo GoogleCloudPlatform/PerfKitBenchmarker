@@ -604,6 +604,8 @@ class ContainerClusterSpecDecoder(option_decoders.TypeVerifier):
   def Decode(self, value, component_full_name, flag_values):
     """Verifies container_cluster dictionary of a benchmark config object."""
     cluster_config = super().Decode(value, component_full_name, flag_values)
+    if cluster_config is None:
+      return None
 
     return ContainerClusterSpec(
         self._GetOptionFullName(component_full_name),

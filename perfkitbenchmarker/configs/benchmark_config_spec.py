@@ -1432,6 +1432,7 @@ class BenchmarkConfigSpec(spec.BaseSpec):
   agent_sandbox: agent_sandbox_spec.BaseAgentSandboxConfigSpec | None
   container_cluster: container_spec.ContainerClusterSpec | None
   container_registry: container_spec.ContainerRegistrySpec | None
+  relational_db: relational_db_spec.RelationalDbSpec | None
 
   def __init__(self, component_full_name, expected_os_types=None, **kwargs):
     """Initializes a BenchmarkConfigSpec.

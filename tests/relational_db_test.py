@@ -173,6 +173,72 @@ class RelationalDbTest(pkb_common_test_case.PkbCommonTestCase):
     with self.assertRaises(errors.Config.InvalidValue):
       self._CreateSpec(deployment_type='kubernetes')
 
+  def test_spec_rejects_subclass_deployment_type_and_use_managed_db_flag(self):
+    class _K8sSpec(relational_db_spec.RelationalDbSpec):
+      DEPLOYMENT_TYPE = relational_db.DeploymentType.KUBERNETES
+
+    FLAGS['use_managed_db'].parse(True)
+    with self.assertRaises(errors.Config.InvalidValue):
+      _K8sSpec(
+          'test',
+          flag_values=FLAGS,
+          cloud='GCP',
+          engine='mysql',
+          db_spec={'GCP': {'machine_type': 'n1-standard-1'}},
+          db_disk_spec={'GCP': {'disk_size': 500}},
+      )
+
+  def test_spec_rejects_explicit_deployment_type_conflicting_with_subclass(
+      self,
+  ):
+    class _K8sSpec(relational_db_spec.RelationalDbSpec):
+      DEPLOYMENT_TYPE = relational_db.DeploymentType.KUBERNETES
+
+    with self.assertRaises(errors.Config.InvalidValue):
+      _K8sSpec(
+          'test',
+          flag_values=FLAGS,
+          cloud='GCP',
+          engine='mysql',
+          deployment_type='managed_db',
+          db_spec={'GCP': {'machine_type': 'n1-standard-1'}},
+          db_disk_spec={'GCP': {'disk_size': 500}},
+      )
+
+  def test_spec_decodes_container_cluster_for_kubernetes(self):
+    k8s_spec = self._CreateSpec(
+        deployment_type='kubernetes',
+        container_cluster={
+            'type': 'Kubernetes',
+            'vm_count': 3,
+            'vm_spec': {'GCP': {'machine_type': 'c4-standard-8'}},
+        },
+    )
+    self.assertIsNotNone(k8s_spec.container_cluster)
+    assert k8s_spec.container_cluster is not None
+    self.assertEqual(k8s_spec.container_cluster.cloud, 'GCP')
+    self.assertEqual(k8s_spec.container_cluster.vm_count, 3)
+    self.assertEqual(
+        k8s_spec.container_cluster.vm_spec.machine_type, 'c4-standard-8'
+    )
+
+  def test_spec_allows_explicit_none_container_cluster_for_kubernetes(self):
+    k8s_spec = self._CreateSpec(
+        deployment_type='kubernetes',
+        container_cluster=None,
+    )
+    self.assertIsNone(k8s_spec.container_cluster)
+
+  def test_spec_drops_container_cluster_for_non_kubernetes(self):
+    managed_spec = self._CreateSpec(
+        container_cluster={
+            'type': 'Kubernetes',
+            'vm_count': 3,
+            'vm_spec': {'AWS': {'machine_type': 'should-not-be-decoded'}},
+        },
+    )
+    self.assertIsNone(managed_spec.container_cluster)
+
   def _CreateSpec(self, **overrides):
     kwargs = {
         'cloud': 'GCP',
