@@ -26,6 +26,7 @@ from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.aws import s3
 from perfkitbenchmarker.providers.aws import util
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 LATEST_CLIENT_JAR = 'athena-java-client-2.1.jar'
@@ -80,7 +81,7 @@ class AthenaQueryError(RuntimeError):
 
 def GetAthenaClientInterface(
     database: str, output_bucket: str, region: str
-) -> edw_service.EdwClientInterface:
+) -> edw_client_interface.EdwClientInterface:
   """Builds and Returns the requested Athena client Interface.
 
   Args:
@@ -103,7 +104,7 @@ def GetAthenaClientInterface(
   )
 
 
-class GenericClientInterface(edw_service.EdwClientInterface):
+class GenericClientInterface(edw_client_interface.EdwClientInterface):
   """Generic Client Interface class for Athena.
 
   Attributes:

@@ -32,6 +32,7 @@ from perfkitbenchmarker.linux_packages import google_cloud_sdk
 from perfkitbenchmarker.linux_packages import mcp_toolbox_for_db
 from perfkitbenchmarker.providers.gcp import flags as gcp_flags
 from perfkitbenchmarker.providers.gcp import util as gcp_util
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -149,7 +150,7 @@ BQ_JDBC_JAVA_FLAGS = {
 _BYTES_PER_GB = 1024 * 1024 * 1024
 
 
-class GenericClientInterface(edw_service.EdwClientInterface):
+class GenericClientInterface(edw_client_interface.EdwClientInterface):
   """Generic Client Interface class for BigQuery.
 
   Attributes:
@@ -584,26 +585,16 @@ class PythonClientInterface(GenericClientInterface):
         )
 
     # Install dependencies for driver
-    self.client_vm.Install('pip')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'sudo apt-get -qq update && DEBIAN_FRONTEND=noninteractive sudo apt-get'
-        ' -qq install python3.12-venv'
-    )
-    self.client_vm.RemoteCommand('python3 -m venv .venv')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'source .venv/bin/activate && pip install google-cloud-bigquery absl-py'
-        ' google-cloud-bigquery-storage pyarrow'
-    )
+    self._PreparePythonVenv([
+        'google-cloud-bigquery',
+        'absl-py',
+        'google-cloud-bigquery-storage',
+        'pyarrow',
+    ])
 
     # Push driver script to client vm
     self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
         os.path.join(BQ_PYTHON_CLIENT_DIR, BQ_PYTHON_CLIENT_FILE)
-    )
-    self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
-        os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
-        )
     )
 
   def ExecuteQuery(
@@ -924,7 +915,7 @@ class ClaudeConversationalAnalyticsClientInterface(
     # Push Claude driver script to claude_dir
     self.client_vm.PushDataFile(
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
             CLAUDE_PYTHON_DRIVER_FILE,
         ),
         os.path.join(self.claude_dir, CLAUDE_PYTHON_DRIVER_FILE),
@@ -932,7 +923,8 @@ class ClaudeConversationalAnalyticsClientInterface(
 
     # Copy edw_python_driver_lib.py to claude_dir
     self.client_vm.RemoteCommand(
-        f'cp {os.path.join(home_dir, edw_service.EDW_PYTHON_DRIVER_LIB_FILE)}'
+        'cp'
+        f' {os.path.join(home_dir, edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE)}'
         f' {self.claude_dir}'
     )
 

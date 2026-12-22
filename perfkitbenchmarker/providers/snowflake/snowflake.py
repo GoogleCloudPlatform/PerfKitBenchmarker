@@ -30,6 +30,7 @@ from perfkitbenchmarker import data
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -54,7 +55,7 @@ SNOWFLAKE_CA_AGENT = flags.DEFINE_string(
 )
 
 
-class SnowflakeClientInterface(edw_service.EdwClientInterface):
+class SnowflakeClientInterface(edw_client_interface.EdwClientInterface):
   """Base client interface for Snowflake."""
 
   warehouse: str
@@ -225,26 +226,13 @@ class PythonClientInterface(SnowflakeClientInterface):
     self._PreparePrivateKey(package_name)
 
     # Install dependencies for driver
-    self.client_vm.Install('pip')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'sudo apt-get -qq update && DEBIAN_FRONTEND=noninteractive sudo apt-get'
-        ' -qq install python3.12-venv'
-    )
-    self.client_vm.RemoteCommand('python3 -m venv .venv')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'source .venv/bin/activate && pip install snowflake-connector-python'
-        ' pyarrow absl-py pandas'
+    self._PreparePythonVenv(
+        ['snowflake-connector-python', 'pyarrow', 'absl-py', 'pandas']
     )
 
     # Push driver script to client vm
     self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
         os.path.join(SNOWFLAKE_PYTHON_CLIENT_DIR, SNOWFLAKE_PYTHON_CLIENT_FILE)
-    )
-    self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
-        os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
-        )
     )
 
   def _RunPythonClientCommand(
@@ -321,28 +309,13 @@ class _BaseSnowflakeCaClientInterface(
   def Prepare(self, package_name: str) -> None:
     """Prepares the client vm by installing packages and driver."""
     assert self.client_vm is not None
-    self.client_vm.Install('pip')
-    self.client_vm.RemoteCommand(
-        'sudo apt-get -qq update && DEBIAN_FRONTEND=noninteractive sudo apt-get'
-        ' -qq install python3.12-venv'
-    )
-    self.client_vm.RemoteCommand('python3 -m venv .venv')
-    self.client_vm.RemoteCommand(
-        'source .venv/bin/activate && pip install pyjwt cryptography requests'
-        ' absl-py'
-    )
+    self._PreparePythonVenv(['pyjwt', 'cryptography', 'requests', 'absl-py'])
 
     for filename in (SNOWFLAKE_CA_COMMON_FILE, self._DRIVER_FILE):
       self.client_vm.PushDataFile(
           os.path.join(SNOWFLAKE_PYTHON_CLIENT_DIR, filename)
       )
 
-    self.client_vm.PushDataFile(
-        os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
-        )
-    )
     self._PreparePrivateKey(package_name)
 
   def _GetModeCommandArgs(self) -> list[str]:
