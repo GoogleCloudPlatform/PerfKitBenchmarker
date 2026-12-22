@@ -1,0 +1,86 @@
+# Copyright 2026 PerfKitBenchmarker Authors. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: {{ name }}
+  region: {{ region }}
+{%- if k8s_version %}
+  version: {{ k8s_version | string | tojson }}
+{%- endif %}
+{%- if tags %}
+  tags:
+{%- for key, value in tags.items() | sort %}
+    {{ key | tojson }}: {{ value | string | tojson }}
+{%- endfor %}
+{%- endif %}
+
+availabilityZones:
+{%- for az in control_plane_zones %}
+  - {{ az }}
+{%- endfor %}
+
+accessConfig:
+  authenticationMode: API_AND_CONFIG_MAP
+
+# Pin the classic managed node group setup; eksctl plans to enable EKS Auto
+# Mode (which skips managed node groups and networking add-ons) by default.
+autoModeConfig:
+  enabled: false
+
+iam:
+  withOIDC: true
+
+vpc:
+  nat:
+    gateway: Disable
+
+managedNodeGroups:
+  - name: default-pool
+    instanceType: {{ default_pool_machine_type }}
+    desiredCapacity: {{ default_pool_vm_count }}
+    minSize: {{ default_pool_vm_count }}
+    maxSize: {{ default_pool_vm_count }}
+    availabilityZones:
+      - {{ zone }}
+    amiFamily: AmazonLinux2023
+    labels:
+      pkb_nodepool: default-pool
+{%- if tags %}
+    tags:
+{%- for key, value in tags.items() | sort %}
+      {{ key | tojson }}: {{ value | string | tojson }}
+{%- endfor %}
+{%- endif %}
+  - name: workers
+    instanceType: {{ worker_machine_type }}
+    desiredCapacity: {{ num_workers }}
+    minSize: {{ num_workers }}
+    maxSize: {{ num_workers }}
+    availabilityZones:
+      - {{ zone }}
+    amiFamily: AmazonLinux2023
+{%- if enable_spot_vm %}
+    spot: true
+{%- endif %}
+    labels:
+      pkb_nodepool: workers
+{%- if tags %}
+    tags:
+{%- for key, value in tags.items() | sort %}
+      {{ key | tojson }}: {{ value | string | tojson }}
+{%- endfor %}
+{%- endif %}

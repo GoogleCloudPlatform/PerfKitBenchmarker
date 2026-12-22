@@ -9,6 +9,7 @@ from absl import flags as absl_flags
 from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import cluster
 from perfkitbenchmarker import data
+from perfkitbenchmarker import errors
 from perfkitbenchmarker import linux_packages
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import regex_util
@@ -19,9 +20,12 @@ from perfkitbenchmarker.providers.aws import aws_placement_group
 from perfkitbenchmarker.providers.aws import aws_virtual_machine
 from perfkitbenchmarker.providers.aws import flags
 from perfkitbenchmarker.providers.aws import util
+from perfkitbenchmarker.resources.container_service import kubernetes_commands
 
 
 FLAGS = absl_flags.FLAGS
+_EKS_CREATE_TIMEOUT = 2700
+_EKS_DELETE_TIMEOUT = 1800
 
 
 def _NoReboot():
@@ -411,3 +415,113 @@ class AWSOnDemandCapacityReservationCluster(AWSCluster):
           'placement_group_id': self._placement_group.name,
       })
     return params
+
+
+class EksK8sCluster(cluster.K8sCluster):
+  """Class representing an Amazon EKS cluster provisioned via eksctl."""
+
+  CLOUD = provider_info.AWS
+  DEFAULT_TEMPLATE = 'cluster/eks/eks_default.yaml.j2'
+
+  def __init__(self, cluster_spec: AWSClusterSpec):
+    super().__init__(cluster_spec)
+    if not self.zone or util.IsRegion(self.zone):
+      raise errors.Config.InvalidValue(
+          f'EksK8sCluster requires a zone, got {self.zone!r}.'
+      )
+    self.region: str = util.GetRegionFromZone(self.zone)
+    available_zones = sorted(util.GetZonesInRegion(self.region) - {self.zone})
+    if not available_zones:
+      raise errors.Config.InvalidValue(
+          f'No second availability zone found in region {self.region!r} for'
+          f' zone {self.zone!r}.'
+      )
+    self.control_plane_zones: list[str] = [self.zone, available_zones[0]]
+    self.default_pool_vm_count: int = (
+        cluster_spec.default_pool.vm_count
+        if cluster_spec.default_pool and cluster_spec.default_pool.vm_count
+        else 1
+    )
+    self.k8s_version = FLAGS.container_cluster_version
+    self._config_path: str = os.path.join(
+        vm_util.GetTempDir(), f'{self.name}_eks.yaml'
+    )
+
+  def _GetTemplateParameters(self) -> dict[str, Any]:
+    return {
+        'name': self.name,
+        'region': self.region,
+        'zone': self.zone,
+        'control_plane_zones': self.control_plane_zones,
+        'k8s_version': self.k8s_version,
+        'num_workers': self.num_workers,
+        'worker_machine_type': self.worker_machine_type,
+        'default_pool_machine_type': self.default_pool_machine_type,
+        'default_pool_vm_count': self.default_pool_vm_count,
+        'enable_spot_vm': flags.USE_AWS_SPOT_INSTANCES.value,
+        'tags': util.MakeDefaultTags(),
+    }
+
+  def _Create(self) -> None:
+    """Creates the EKS cluster using eksctl."""
+    with open(self._config_path, 'w') as config_file:
+      config_file.write(self._config)
+    cmd = [
+        FLAGS.eksctl,
+        'create',
+        'cluster',
+        '-f',
+        self._config_path,
+        '--write-kubeconfig=false',
+    ]
+    stdout, stderr, retcode = vm_util.IssueCommand(
+        cmd, timeout=_EKS_CREATE_TIMEOUT, raise_on_failure=False
+    )
+    if retcode:
+      combined_output = f'{stdout}\n{stderr}'
+      if 'The maximum number of VPCs has been reached' in combined_output:
+        raise errors.Benchmarks.QuotaFailure(combined_output)
+      raise errors.Resource.CreationError(
+          f'eksctl create cluster failed (exit {retcode}): {combined_output}'
+      )
+
+  def _PostCreate(self) -> None:
+    """Configures kubeconfig and records the cluster's Kubernetes version."""
+    super()._PostCreate()
+    self._UpdateKubeconfig()
+    self.k8s_version = kubernetes_commands.GetK8sVersion()
+
+  def _UpdateKubeconfig(self) -> None:
+    """Updates kubeconfig via `aws eks update-kubeconfig`."""
+    cmd = util.AWS_PREFIX + [
+        'eks',
+        'update-kubeconfig',
+        '--name',
+        self.name,
+        '--region',
+        self.region,
+    ]
+    if self.kubeconfig:
+      cmd.extend(['--kubeconfig', self.kubeconfig])
+    vm_util.IssueRetryableCommand(cmd)
+
+  def _Delete(self) -> None:
+    """Deletes the EKS cluster using eksctl."""
+    vm_util.IssueCommand(
+        [
+            FLAGS.eksctl,
+            'delete',
+            'cluster',
+            '--name',
+            self.name,
+            '--region',
+            self.region,
+            '--wait',
+        ],
+        timeout=_EKS_DELETE_TIMEOUT,
+    )
+
+  def GetResourceMetadata(self) -> dict[str, Any]:
+    metadata = super().GetResourceMetadata()
+    metadata['region'] = self.region
+    return metadata
