@@ -33,7 +33,7 @@ from perfkitbenchmarker.configs import benchmark_config_spec
 from perfkitbenchmarker.providers.aws import aws_virtual_machine as aws_vm
 from perfkitbenchmarker.providers.gcp import gce_virtual_machine as gce_vm
 from perfkitbenchmarker.providers.gcp import gcp_spanner
-from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_cluster
+from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.resources.container_service import container_cluster
 from tests import pkb_common_test_case
 
@@ -317,7 +317,9 @@ class ConstructSpannerTestCase(_BenchmarkSpecTestCase):
     self.assertEqual(self.test_bm_spec.relational_db.nodes, 10)  # pyrefly: ignore[missing-attribute]
 
 
-class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
+class ConstructSpannerOmniKubernetesRelationalDbTestCase(
+    _BenchmarkSpecTestCase
+):
 
   def setUp(self):
     super().setUp()
@@ -332,12 +334,13 @@ class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
     spec.ConstructRelationalDb()
     return spec
 
-  def testConstructSpannerOmniCluster(self):
+  def testConstructSpannerOmniKubernetesRelationalDb(self):
     spec = self._CreateSpec()
 
     cluster = spec.relational_db
     self.assertIsInstance(
-        cluster, gcp_spanner_omni_cluster.GcpSpannerOmniCluster
+        cluster,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb,
     )
     self.assertIs(cluster.container_cluster, spec.container_cluster)
     with self.assertRaises(errors.Resource.CreationError):
@@ -347,7 +350,7 @@ class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
     self.assertEqual(cluster.database_name, 'benchbase')
     self.assertIn(cluster, spec.resources)
 
-  def testConstructSpannerOmniClusterRejectsUnknownCloud(self):
+  def testConstructSpannerOmniKubernetesRelationalDbRejectsUnknownCloud(self):
     spec = self._CreateSpec()
     spec.config.relational_db.cloud = 'UnknownOmniCloud'
     with mock.patch.object(providers, 'LoadProvider', autospec=True):
@@ -369,7 +372,8 @@ class ConstructSpannerOmniClusterTestCase(_BenchmarkSpecTestCase):
       spec.ConstructRelationalDb()
       with self.assertRaisesRegex(
           errors.Config.InvalidValue,
-          "GcpSpannerOmniCluster requires the 'clients' vm_group",
+          "GcpSpannerOmniKubernetesRelationalDb requires the 'clients'"
+          ' vm_group',
       ):
         spec.CheckPrerequisites()
 
@@ -417,7 +421,7 @@ cluster_boot:
     spec.ConstructRelationalDb()
     with self.assertRaisesRegex(
         errors.Config.InvalidValue,
-        'GcpSpannerOmniCluster requires a container_cluster',
+        'GcpSpannerOmniKubernetesRelationalDb requires a container_cluster',
     ):
       spec.CheckPrerequisites()
 

@@ -16,12 +16,13 @@
 Requires: A container_cluster (one node per Spanner Omni server) and a Linux
 client VM in the same VPC, both initialized by PKB.
 
-`BaseSpannerOmniCluster` holds the cloud-agnostic logic: it deploys a
+`SpannerOmniKubernetesRelationalDb` holds the cloud-agnostic logic: it deploys a
 multi-zone Spanner Omni cluster via Helm in secure TLS mode with password
 authentication and manages PostgreSQL-dialect databases through the Spanner
 Omni CLI running inside a Spanner pod. Clients connect through PGAdapter
 (`type=omni`) on the client VM. Provider subclasses (e.g.
-`providers/gcp/gcp_spanner_omni_cluster.py`) supply the license key, storage
+`providers/gcp/gcp_spanner_omni_kubernetes_relational_db.py`) supply the license
+key, storage
 class, and backup storage integration.
 """
 
@@ -51,7 +52,7 @@ from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.linux_packages import pgadapter
-from perfkitbenchmarker.resources import spanner_omni_cluster_spec
+from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db_spec
 from perfkitbenchmarker.resources.container_service import helm
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
@@ -314,12 +315,12 @@ class _ClientVmState:
 class SpannerOmniPostgresQueryTools(
     sql_engine_utils.SpannerPostgresCliQueryTools
 ):
-  """`SpannerPostgresCliQueryTools` backed by `BaseSpannerOmniCluster`."""
+  """`SpannerPostgresCliQueryTools` backed by `SpannerOmniKubernetesRelationalDb`."""
 
   def __init__(
       self,
       vm: virtual_machine.BaseVirtualMachine,
-      cluster: 'BaseSpannerOmniCluster',
+      cluster: 'SpannerOmniKubernetesRelationalDb',
   ):
     self.cluster = cluster
     connection_properties = sql_engine_utils.DbConnectionProperties(
@@ -354,7 +355,9 @@ class SpannerOmniPostgresQueryTools(
     self.Connect()
 
 
-class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
+class SpannerOmniKubernetesRelationalDb(
+    kubernetes_relational_db.KubernetesRelationalDb
+):
   """A multi-zone Spanner Omni cluster deployed on Kubernetes via Helm.
 
   Lifecycle:
@@ -375,7 +378,7 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
   `_ExternalStorageCliArgs` and `CheckSpecPrerequisites`.
 
   Attributes:
-    spec: The `SpannerOmniClusterSpec`.
+    spec: The `SpannerOmniKubernetesRelationalDbSpec`.
     container_cluster: The Kubernetes cluster hosting Spanner Omni.
     client_vm: Primary client VM (runs Spanner CLI and PGAdapter).
     client_vms_query_tools: Per-VM query tools.
@@ -398,10 +401,12 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
 
   def __init__(
       self,
-      omni_spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec,
+      omni_spec: spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec,
   ):
     super().__init__(omni_spec)
-    self.spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec = omni_spec
+    self.spec: (
+        spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec
+    ) = omni_spec
     self._client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
     self.database_name = omni_spec.database_name
     self.omni_version: str | None = omni_spec.version
@@ -492,7 +497,8 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
 
   @classmethod
   def CheckSpecPrerequisites(
-      cls, omni_spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec
+      cls,
+      omni_spec: spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec,
   ) -> None:
     """Verifies spec prerequisites before provisioning.
 
@@ -583,7 +589,7 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
       return self.spec.replicas_per_zone
     return (
         self._NodesPerZone()
-        or spanner_omni_cluster_spec.DEFAULT_REPLICAS_PER_ZONE
+        or spanner_omni_kubernetes_relational_db_spec.DEFAULT_REPLICAS_PER_ZONE
     )
 
   @property
@@ -592,7 +598,7 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
     if self.spec.root_servers_per_zone is not None:
       return self.spec.root_servers_per_zone
     return min(
-        spanner_omni_cluster_spec.DEFAULT_ROOT_SERVERS_PER_ZONE,
+        spanner_omni_kubernetes_relational_db_spec.DEFAULT_ROOT_SERVERS_PER_ZONE,
         self.replicas_per_zone,
     )
 
@@ -790,6 +796,17 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
         lambda qt: qt.InstallPackages(), self.client_vms_query_tools
     )
 
+  def Delete(self, freeze: bool = False) -> None:
+    """Deletes Spanner Omni, skipping teardown if creation never succeeded."""
+    if self.user_managed:
+      return
+    if not self.created:
+      # BaseResource.Delete() calls GetResourceMetadata() before checking
+      # self.created, which asserts client VMs were attached via SetVms().
+      self.deleted = True
+      return
+    super().Delete(freeze=freeze)
+
   def _DeleteResource(self) -> None:
     """Deletes Spanner Omni without failing the rest of the teardown.
 
@@ -906,9 +923,9 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
   def GetResourceMetadata(self) -> dict[str, Any]:
     """Returns cluster and Spanner Omni configuration metadata."""
     metadata: dict[str, Any] = {}
-    assert self.client_vms_query_tools, (
-        'Client VMs must be attached via SetVms() before GetResourceMetadata().'
-    )
+    assert (
+        self.client_vms_query_tools
+    ), 'Client VMs must be attached via SetVms() before GetResourceMetadata().'
     primary_client = self.client_vms_query_tools[0].vm
     assert primary_client is not None
     metadata.update({
@@ -1041,9 +1058,7 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
   def _GetCaCertPem(self) -> bytes:
     """Returns the Omni API CA cert PEM, reading the K8s Secret if needed."""
     if self._ca_cert_pem is None:
-      self._ca_cert_pem = self._ReadK8sSecretKey(
-          _TLS_SECRET_NAME, _CA_CERT_KEY
-      )
+      self._ca_cert_pem = self._ReadK8sSecretKey(_TLS_SECRET_NAME, _CA_CERT_KEY)
     return self._ca_cert_pem
 
   def _CreateAdminPasswordSecret(self) -> None:
@@ -1318,10 +1333,14 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
     it never appears on a command line, and the pod-side copy is removed right
     after logging in.
     """
+    # The minimal Spanner Omni container `sh` lacks a `umask` builtin, so create
+    # an empty file and lock it to 0600 before streaming the password into it.
     login_script = (
         f"trap 'rm -f {_POD_ADMIN_PASSWORD_FILE}' EXIT && "
-        f'cat > {_POD_ADMIN_PASSWORD_FILE} && '
+        f'rm -f {_POD_ADMIN_PASSWORD_FILE} && '
+        f'cat /dev/null > {_POD_ADMIN_PASSWORD_FILE} && '
         f'chmod 600 {_POD_ADMIN_PASSWORD_FILE} && '
+        f'cat > {_POD_ADMIN_PASSWORD_FILE} && '
         f'HOME=/tmp {_SPANNER_CLI_BIN} auth login {_ADMIN_USERNAME} '
         f'--password-file={_POD_ADMIN_PASSWORD_FILE} '
         f'--ca-certificate-file={_POD_CA_CERT_PATH} '
@@ -1821,7 +1840,7 @@ class BaseSpannerOmniCluster(kubernetes_relational_db.KubernetesRelationalDb):
         f'awk -v b={shlex.quote(_HOSTS_MARKER_BEGIN)} '
         f'-v e={shlex.quote(_HOSTS_MARKER_END)} '
         f'{shlex.quote(_HOSTS_STRIP_AWK_SCRIPT)} /etc/hosts > "$tmp" && '
-        f"printf '%s\\n' {shlex.quote(hosts_block)} >> \"$tmp\" && "
+        f'printf \'%s\\n\' {shlex.quote(hosts_block)} >> "$tmp" && '
         'sudo tee /etc/hosts < "$tmp" > /dev/null'
     )
     if self.pod_endpoints == endpoints and self.load_balancer_ip == lb_ip:

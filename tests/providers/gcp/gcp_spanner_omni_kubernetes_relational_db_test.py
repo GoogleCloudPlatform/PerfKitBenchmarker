@@ -25,7 +25,7 @@ from perfkitbenchmarker import relational_db_spec
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
-from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_cluster
+from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.providers.gcp import google_kubernetes_engine
 from perfkitbenchmarker.providers.gcp import util as gcp_util
 from perfkitbenchmarker.resources.container_service import container
@@ -37,7 +37,7 @@ _LICENSE_URI = 'projects/project/secrets/license/versions/latest'
 
 
 def _Spec(**kwargs):
-  return gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec(
+  return gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec(
       'test_component',
       flag_values=FLAGS,
       cloud='GCP',
@@ -48,7 +48,9 @@ def _Spec(**kwargs):
   )
 
 
-class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
+class GcpSpannerOmniKubernetesRelationalDbTest(
+    pkb_common_test_case.PkbCommonTestCase
+):
 
   def setUp(self):
     super().setUp()
@@ -92,7 +94,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
 
   def _NewCluster(self, **spec_kwargs):
     spec_kwargs.setdefault('replicas_per_zone', self.mock_cluster.num_nodes)
-    cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(
+    cluster = gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb(
         _Spec(**spec_kwargs)
     )
     cluster.SetContainerCluster(self.mock_cluster)
@@ -106,13 +108,13 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
             relational_db.DeploymentType.KUBERNETES,
             sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
         ),
-        gcp_spanner_omni_cluster.GcpSpannerOmniCluster,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb,
     )
     self.assertIs(
         relational_db_spec.GetRelationalDbSpecClass(
             'GCP', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
         ),
-        gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec,
     )
 
   @flagsaver.flagsaver(spanner_omni_gcs_backup_bucket='bucket')
@@ -150,7 +152,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
         license_uri=_LICENSE_URI,
     )
 
-    gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+    gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
         omni_spec
     )
 
@@ -159,7 +161,9 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
     )
     self.assertEqual(self.mock_gcloud_cmd.flags, {'format': 'gsutil'})
     self.mock_gcloud_cmd.Issue.assert_called_once_with(raise_on_failure=False)
-    cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(omni_spec)
+    cluster = gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb(
+        omni_spec
+    )
     cluster.SetContainerCluster(self.mock_cluster)
     self.assertEqual(
         cluster._ExternalStorageCliArgs(), ['--gcs-bucket-name=bucket']
@@ -275,7 +279,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
             errors.Setup.InvalidConfigurationError,
             'Cannot list Spanner Omni GCS backup bucket gs://my-backup-bucket',
         ):
-          gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+          gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
               _Spec(
                   gcs_backup_bucket='my-backup-bucket',
                   license_uri=_LICENSE_URI,
@@ -283,19 +287,19 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
           )
 
   def testCheckSpecPrerequisitesSkipsBucketCheckWithoutBucket(self):
-    gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+    gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
         _Spec(license_uri=_LICENSE_URI)
     )
     self.mock_gcloud.assert_not_called()
 
   def testCheckSpecPrerequisitesAcceptsSecretManagerVersion(self):
-    gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+    gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
         _Spec(license_uri=_LICENSE_URI)
     )
 
   def testCheckSpecPrerequisitesAcceptsLocalFile(self):
     license_file = self.create_tempfile(content='license-key')
-    gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+    gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
         _Spec(license_uri=license_file.full_path)
     )
 
@@ -303,7 +307,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
     with self.assertRaisesRegex(
         errors.Config.InvalidValue, 'spanner_omni_license_uri must be set'
     ):
-      gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+      gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
           _Spec()
       )
 
@@ -317,7 +321,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
         with self.assertRaisesRegex(
             errors.Config.InvalidValue, 'must be a Secret Manager'
         ):
-          gcp_spanner_omni_cluster.GcpSpannerOmniCluster.CheckSpecPrerequisites(
+          gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
               _Spec(license_uri=license_uri)
           )
 
@@ -328,7 +332,7 @@ class GcpSpannerOmniClusterTest(pkb_common_test_case.PkbCommonTestCase):
     gke_cluster.zones = ['us-central1-a', 'us-central1-b', 'us-central1-c']
     gke_cluster.zone = 'us-central1-a,us-central1-b,us-central1-c'
     gke_cluster.num_nodes = 2
-    cluster = gcp_spanner_omni_cluster.GcpSpannerOmniCluster(
+    cluster = gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDb(
         _Spec(license_uri=_LICENSE_URI)
     )
     cluster.SetContainerCluster(gke_cluster)

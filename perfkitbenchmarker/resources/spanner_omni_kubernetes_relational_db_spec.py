@@ -139,17 +139,17 @@ _DEFAULT_NONE_STRING = (
 )
 
 
-class SpannerOmniClusterSpec(
+class SpannerOmniKubernetesRelationalDbSpec(
     kubernetes_relational_db_spec.KubernetesRelationalDbSpec
 ):
   """Configurable options of a Spanner Omni cluster.
 
   Provider-specific options live in subclasses registered with `CLOUD` and
-  `ENGINE` attributes (e.g. `GcpSpannerOmniClusterSpec`).
+  `ENGINE` attributes (e.g. `GcpSpannerOmniKubernetesRelationalDbSpec`).
 
   Attributes:
     cloud: Cloud provider hosting the Kubernetes cluster (selects the
-      provider-specific `BaseSpannerOmniCluster` subclass).
+      provider-specific `SpannerOmniKubernetesRelationalDb` subclass).
     client_vm_group: VM group whose first VM runs the Spanner CLI (for TLS
       certificates) and PGAdapter.
     database_name: PostgreSQL-dialect database to create or restore.

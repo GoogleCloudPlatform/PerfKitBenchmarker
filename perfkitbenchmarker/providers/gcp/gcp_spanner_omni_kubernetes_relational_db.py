@@ -13,7 +13,8 @@
 # limitations under the License.
 """GCP (GKE) implementation of the Spanner Omni cluster resource.
 
-Adds the GCP-specific pieces to `BaseSpannerOmniCluster`: the license key from
+Adds the GCP-specific pieces to `SpannerOmniKubernetesRelationalDb`: the license
+key from
 Secret Manager (or a local file), the hyperdisk storage class, and GCS external
 backup storage.
 `CheckSpecPrerequisites` runs a runner-side visibility/object-listing pre-flight
@@ -34,8 +35,8 @@ from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.providers.gcp import util as gcp_util
-from perfkitbenchmarker.resources import spanner_omni_cluster
-from perfkitbenchmarker.resources import spanner_omni_cluster_spec
+from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db
+from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db_spec
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
 
 _SPANNER_OMNI_GCS_BACKUP_BUCKET = flags.DEFINE_string(
@@ -56,8 +57,8 @@ def _IsSecretManagerVersion(license_uri: str) -> bool:
   return bool(_SECRET_MANAGER_VERSION_RE.match(license_uri))
 
 
-class GcpSpannerOmniClusterSpec(
-    spanner_omni_cluster_spec.SpannerOmniClusterSpec
+class GcpSpannerOmniKubernetesRelationalDbSpec(
+    spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec
 ):
   """GCP-specific options of a Spanner Omni cluster.
 
@@ -139,12 +140,15 @@ def _VerifyGcsBackupBucketAccess(bucket_name: str) -> None:
         f'Cannot list Spanner Omni GCS backup bucket {bucket_uri}. Verify the'
         ' bucket exists and that the runner service account (and GKE node'
         ' service account / Workload Identity principal for namespace'
-        f' `{spanner_omni_cluster.NAMESPACE}`) have roles/storage.objectUser'
-        f' and roles/storage.legacyBucketReader (stderr: {stderr}).'
+        f' `{spanner_omni_kubernetes_relational_db.NAMESPACE}`) have'
+        ' roles/storage.objectUser and roles/storage.legacyBucketReader'
+        f' (stderr: {stderr}).'
     )
 
 
-class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
+class GcpSpannerOmniKubernetesRelationalDb(
+    spanner_omni_kubernetes_relational_db.SpannerOmniKubernetesRelationalDb
+):
   """Spanner Omni on GKE."""
 
   CLOUD = provider_info.GCP
@@ -188,16 +192,18 @@ class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
     return zone_short_names
 
   @property
-  def gcp_spec(self) -> GcpSpannerOmniClusterSpec:
-    if not isinstance(self.spec, GcpSpannerOmniClusterSpec):
+  def gcp_spec(self) -> GcpSpannerOmniKubernetesRelationalDbSpec:
+    if not isinstance(self.spec, GcpSpannerOmniKubernetesRelationalDbSpec):
       raise errors.Config.InvalidValue(
-          f'Expected a GcpSpannerOmniClusterSpec, got {type(self.spec)}.'
+          'Expected a GcpSpannerOmniKubernetesRelationalDbSpec, got'
+          f' {type(self.spec)}.'
       )
     return self.spec
 
   @classmethod
   def CheckSpecPrerequisites(
-      cls, omni_spec: spanner_omni_cluster_spec.SpannerOmniClusterSpec
+      cls,
+      omni_spec: spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec,
   ) -> None:
     """Verifies the license key location and the backup bucket.
 
@@ -219,9 +225,10 @@ class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
           ' secret version (projects/<project>/secrets/<secret>/versions/'
           '<version>) or an existing local file.'
       )
-    if not isinstance(omni_spec, GcpSpannerOmniClusterSpec):
+    if not isinstance(omni_spec, GcpSpannerOmniKubernetesRelationalDbSpec):
       raise errors.Config.InvalidValue(
-          f'Expected a GcpSpannerOmniClusterSpec, got {type(omni_spec)}.'
+          'Expected a GcpSpannerOmniKubernetesRelationalDbSpec, got'
+          f' {type(omni_spec)}.'
       )
     if omni_spec.gcs_backup_bucket:
       _VerifyGcsBackupBucketAccess(omni_spec.gcs_backup_bucket)
@@ -271,10 +278,11 @@ class GcpSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
       errors.Resource.RetryableCreationError: If fetching the Service fails or
         the LoadBalancer IP is not ready yet.
     """
-    service_name = spanner_omni_cluster.SERVICE_NAME
+    service_name = spanner_omni_kubernetes_relational_db.SERVICE_NAME
     try:
       return kubernetes_commands.GetLoadBalancerIPOnce(
-          service_name, namespace=spanner_omni_cluster.NAMESPACE
+          service_name,
+          namespace=spanner_omni_kubernetes_relational_db.NAMESPACE,
       )
     except (
         errors.VmUtil.IssueCommandError,

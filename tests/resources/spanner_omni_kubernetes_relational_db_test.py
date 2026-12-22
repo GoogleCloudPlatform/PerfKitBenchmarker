@@ -38,12 +38,13 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.configs import benchmark_config_spec
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.linux_packages import pgadapter
+
 # Register GCP flags (such as --spanner_omni_gcs_backup_bucket) at import time
 # so PkbCommonTestCase's flagsaver snapshot preserves them across tests.
-from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_cluster
+from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.providers.gcp import google_kubernetes_engine
-from perfkitbenchmarker.resources import spanner_omni_cluster
-from perfkitbenchmarker.resources import spanner_omni_cluster_spec
+from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db
+from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db_spec
 from perfkitbenchmarker.resources.container_service import container
 from perfkitbenchmarker.resources.container_service import helm
 from perfkitbenchmarker.resources.container_service import kubectl
@@ -55,8 +56,8 @@ _ZONES = 'us-central1-a,us-central1-b,us-central1-c'
 _LICENSE_FILENAME = 'fake_license.bin'
 
 
-class FakeSpannerOmniClusterSpec(
-    spanner_omni_cluster_spec.SpannerOmniClusterSpec
+class FakeSpannerOmniKubernetesRelationalDbSpec(
+    spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec
 ):
   """Provider spec stub with a provider-specific backup bucket option."""
 
@@ -73,7 +74,9 @@ class FakeSpannerOmniClusterSpec(
     return result
 
 
-class FakeSpannerOmniCluster(spanner_omni_cluster.BaseSpannerOmniCluster):
+class FakeSpannerOmniKubernetesRelationalDb(
+    spanner_omni_kubernetes_relational_db.SpannerOmniKubernetesRelationalDb
+):
   """Provider stub used to test the cloud-agnostic base class."""
 
   CLOUD = provider_info.UNIT_TEST
@@ -136,16 +139,18 @@ def _PodsJson(*pods):
 
 
 def _Spec(**kwargs):
-  kwargs.setdefault('cloud', FakeSpannerOmniCluster.CLOUD)
+  kwargs.setdefault('cloud', FakeSpannerOmniKubernetesRelationalDb.CLOUD)
   kwargs.setdefault('engine', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES)
   kwargs.setdefault('database_name', 'benchbase')
   kwargs.setdefault('license_uri', '/fake/spanner_omni_license')
-  return FakeSpannerOmniClusterSpec(
+  return FakeSpannerOmniKubernetesRelationalDbSpec(
       'test_component', flag_values=FLAGS, **kwargs
   )
 
 
-class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
+class SpannerOmniKubernetesRelationalDbTestBase(
+    pkb_common_test_case.PkbCommonTestCase
+):
 
   def setUp(self):
     super().setUp()
@@ -190,9 +195,7 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
         return ('12345\n', '')
       return ('', '')
 
-    def _DefaultRemoteCommandWithReturnCode(
-        cmd, *unused_args, **unused_kwargs
-    ):
+    def _DefaultRemoteCommandWithReturnCode(cmd, *unused_args, **unused_kwargs):
       if 'kill -0' in cmd:
         return ('', '', 0)
       return ('', '', 1)
@@ -203,7 +206,7 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
     )
 
   def _ConstructNoVms(self, omni_spec, cluster=None):
-    omni_cluster = FakeSpannerOmniCluster(omni_spec)
+    omni_cluster = FakeSpannerOmniKubernetesRelationalDb(omni_spec)
     omni_cluster.SetContainerCluster(
         self.mock_cluster if cluster is None else cluster
     )
@@ -241,11 +244,13 @@ class SpannerOmniClusterTestBase(pkb_common_test_case.PkbCommonTestCase):
     )
 
 
-class SpecTest(SpannerOmniClusterTestBase):
+class SpecTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def testDefaults(self):
     omni_spec = _Spec()
-    self.assertEqual(omni_spec.cloud, FakeSpannerOmniCluster.CLOUD)
+    self.assertEqual(
+        omni_spec.cloud, FakeSpannerOmniKubernetesRelationalDb.CLOUD
+    )
     self.assertEqual(omni_spec.client_vm_group, 'clients')
     self.assertIsNone(omni_spec.replicas_per_zone)
     self.assertIsNone(omni_spec.zones)
@@ -281,7 +286,7 @@ class SpecTest(SpannerOmniClusterTestBase):
     self.assertEqual(omni_spec.memory_request, '50Gi')
 
   def testLicenseUriDefinedOnBaseSpec(self):
-    omni_spec = spanner_omni_cluster_spec.SpannerOmniClusterSpec(
+    omni_spec = spanner_omni_kubernetes_relational_db_spec.SpannerOmniKubernetesRelationalDbSpec(
         'test_component',
         flag_values=FLAGS,
         cloud=provider_info.UNIT_TEST,
@@ -302,21 +307,23 @@ class SpecTest(SpannerOmniClusterTestBase):
     with self.assertRaisesRegex(
         errors.Config.InvalidValue, 'spanner_omni_license_uri must be set'
     ):
-      FakeSpannerOmniCluster.CheckSpecPrerequisites(_Spec(license_uri=None))
+      FakeSpannerOmniKubernetesRelationalDb.CheckSpecPrerequisites(
+          _Spec(license_uri=None)
+      )
 
   def testGetRelationalDbSpecClass(self):
     self.assertIs(
         relational_db_spec.GetRelationalDbSpecClass(
-            FakeSpannerOmniCluster.CLOUD,
+            FakeSpannerOmniKubernetesRelationalDb.CLOUD,
             sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
         ),
-        FakeSpannerOmniClusterSpec,
+        FakeSpannerOmniKubernetesRelationalDbSpec,
     )
     self.assertIs(
         relational_db_spec.GetRelationalDbSpecClass(
             'GCP', sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
         ),
-        gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec,
     )
 
   def testDecodedFromBenchmarkConfig(self):
@@ -333,7 +340,8 @@ class SpecTest(SpannerOmniClusterTestBase):
     omni_spec = config_spec.relational_db  # pyrefly: ignore[missing-attribute]
     # Decoded with the provider spec registered for the cloud and engine.
     self.assertIsInstance(
-        omni_spec, gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec
+        omni_spec,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec,
     )
     self.assertEqual(omni_spec.cloud, 'GCP')
     self.assertEqual(omni_spec.database_name, 'sbtest')
@@ -355,7 +363,8 @@ class SpecTest(SpannerOmniClusterTestBase):
     )
     omni_spec = config_spec.relational_db  # pyrefly: ignore[missing-attribute]
     self.assertIsInstance(
-        omni_spec, gcp_spanner_omni_cluster.GcpSpannerOmniClusterSpec
+        omni_spec,
+        gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec,
     )
     self.assertEqual(omni_spec.cloud, 'GCP')
 
@@ -378,15 +387,15 @@ class SpecTest(SpannerOmniClusterTestBase):
   def testGetRelationalDbClass(self):
     self.assertIs(
         relational_db.GetRelationalDbClass(
-            FakeSpannerOmniCluster.CLOUD,
+            FakeSpannerOmniKubernetesRelationalDb.CLOUD,
             relational_db.DeploymentType.KUBERNETES,
             sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
         ),
-        FakeSpannerOmniCluster,
+        FakeSpannerOmniKubernetesRelationalDb,
     )
 
 
-class HelperFunctionsTest(SpannerOmniClusterTestBase):
+class HelperFunctionsTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def testBuildLocationsJsonUsesProviderRegionAndShortNameOverrides(self):
     cluster = self._NewCluster()
@@ -440,12 +449,15 @@ class HelperFunctionsTest(SpannerOmniClusterTestBase):
         )
     )
     self.assertEqual(
-        spanner_omni_cluster.ResolveLatestOmniReleaseVersion(), '2026.r5'
+        spanner_omni_kubernetes_relational_db.ResolveLatestOmniReleaseVersion(),
+        '2026.r5',
     )
 
   def testResolveLatestOmniReleaseVersionRespectsExplicitVersion(self):
     self.assertEqual(
-        spanner_omni_cluster.ResolveLatestOmniReleaseVersion('2026.r4-lts.1'),
+        spanner_omni_kubernetes_relational_db.ResolveLatestOmniReleaseVersion(
+            '2026.r4-lts.1'
+        ),
         '2026.r4-lts.1',
     )
 
@@ -462,7 +474,7 @@ class HelperFunctionsTest(SpannerOmniClusterTestBase):
         errors.Resource.CreationError,
         'No valid Spanner Omni release versions found',
     ):
-      spanner_omni_cluster.ResolveLatestOmniReleaseVersion()
+      spanner_omni_kubernetes_relational_db.ResolveLatestOmniReleaseVersion()
 
   def testCreateAdminPasswordSecretMeetsPolicy(self):
     cluster = self._NewCluster()
@@ -487,13 +499,13 @@ class HelperFunctionsTest(SpannerOmniClusterTestBase):
     self.assertTrue(any(not c.isalnum() for c in password))
 
 
-class LifecycleTest(SpannerOmniClusterTestBase):
+class LifecycleTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def setUp(self):
     super().setUp()
     self.enter_context(
         mock.patch.object(
-            spanner_omni_cluster,
+            spanner_omni_kubernetes_relational_db,
             'ResolveLatestOmniReleaseVersion',
             autospec=True,
             return_value='2026.r5',
@@ -521,7 +533,9 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     cluster = self._NewCluster()
     mock_check = self.enter_context(
         mock.patch.object(
-            FakeSpannerOmniCluster, 'CheckSpecPrerequisites', autospec=True
+            FakeSpannerOmniKubernetesRelationalDb,
+            'CheckSpecPrerequisites',
+            autospec=True,
         )
     )
 
@@ -1125,6 +1139,38 @@ class LifecycleTest(SpannerOmniClusterTestBase):
     mock_stop.assert_not_called()
     self.mock_helm.assert_called_once()
 
+  def testDeleteBeforeSetVmsAndCreateSkipsMetadataAndTeardown(self):
+    cluster = self._ConstructNoVms(_Spec())
+    mock_get_metadata = self.enter_context(
+        mock.patch.object(
+            cluster, 'GetResourceMetadata', wraps=cluster.GetResourceMetadata
+        )
+    )
+
+    cluster.Delete()
+
+    self.assertTrue(cluster.deleted)
+    mock_get_metadata.assert_not_called()
+    self.mock_helm.assert_not_called()
+    self.mock_run_kubectl.assert_not_called()
+
+  def testDeleteAfterCreateCollectsMetadataAndDeletes(self):
+    self.mock_run_kubectl.return_value = ('', '', 0)
+    cluster = self._NewCluster()
+    cluster.created = True
+    mock_get_metadata = self.enter_context(
+        mock.patch.object(
+            cluster, 'GetResourceMetadata', wraps=cluster.GetResourceMetadata
+        )
+    )
+
+    cluster.Delete()
+
+    self.assertTrue(cluster.deleted)
+    self.assertIsNotNone(cluster.delete_end_time)
+    mock_get_metadata.assert_called_once_with()
+    self.mock_helm.assert_called_once()
+
   def testEnsureNamespaceExistsRaisesOnUnexpectedError(self):
     self.mock_run_kubectl.return_value = ('', 'Error (Forbidden)', 1)
     with self.assertRaisesRegex(
@@ -1236,9 +1282,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
           cluster.GetResourceMetadata()['omni_pgadapter_jvm_args'], '-Xms2g'
       )
     with flagsaver.flagsaver(spanner_omni_pgadapter_jvm_args='   '):
-      self.assertNotIn(
-          'omni_pgadapter_jvm_args', cluster.GetResourceMetadata()
-      )
+      self.assertNotIn('omni_pgadapter_jvm_args', cluster.GetResourceMetadata())
 
   def testGetResourceMetadataWithoutClientVmRaises(self):
     cluster = self._ConstructNoVms(_Spec())
@@ -1247,7 +1291,7 @@ class LifecycleTest(SpannerOmniClusterTestBase):
       cluster.GetResourceMetadata()
 
 
-class PodEndpointsTest(SpannerOmniClusterTestBase):
+class PodEndpointsTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def testPrioritizesRootServerInClientZone(self):
     self.mock_cluster.zones = ['us-central1-a', 'us-central1-c']
@@ -1329,7 +1373,7 @@ class PodEndpointsTest(SpannerOmniClusterTestBase):
     )
 
 
-class CliTest(SpannerOmniClusterTestBase):
+class CliTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def testLoginStreamsPasswordOverStdin(self):
     cluster = self._NewCluster()
@@ -1359,6 +1403,12 @@ class CliTest(SpannerOmniClusterTestBase):
         cmd[2],
     )
     self.assertIn('auth login admin', cmd[2])
+    self.assertNotIn('umask', cmd[2])
+    self.assertIn(
+        'cat /dev/null > /tmp/admin_pw.txt && chmod 600 /tmp/admin_pw.txt &&'
+        ' cat > /tmp/admin_pw.txt',
+        cmd[2],
+    )
     self.assertNotIn('Test-Password-123', cmd[2])
     self.assertEqual(os.listdir(self.temp_dir), [])
 
@@ -2037,7 +2087,7 @@ class CliTest(SpannerOmniClusterTestBase):
       self._NewCluster().WaitForDatabaseOperation('op', 'benchbase')
 
 
-class ClientTest(SpannerOmniClusterTestBase):
+class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
 
   def setUp(self):
     super().setUp()
