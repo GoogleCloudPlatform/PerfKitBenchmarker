@@ -182,7 +182,8 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   client_vm = client_vms[0]
   db = benchmark_spec.relational_db
   assert db is not None
-  hammerdb.SetDefaultConfig(GetNumCpus(db))
+  is_iaas = db.deployment_type == relational_db.DeploymentType.IAAS
+  hammerdb.SetDefaultConfig(GetNumCpus(db), is_iaas=is_iaas)
 
   if hammerdb.HAMMERDB_SCRIPT.value == hammerdb.HAMMERDB_SCRIPT_TPC_C:
     # TPC-C: ~100MB per warehouse including tables, indexes, and page overhead
@@ -440,9 +441,10 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
   script = hammerdb.HAMMERDB_SCRIPT.value
   timeout = hammerdb.HAMMERDB_RUN_TIMEOUT.value
 
-  hammerdb.SetDefaultConfig(num_cpus)
+  is_iaas = db.deployment_type == relational_db.DeploymentType.IAAS
+  hammerdb.SetDefaultConfig(num_cpus, is_iaas=is_iaas)
 
-  metadata = hammerdb.GetMetadata(db.engine)
+  metadata = hammerdb.GetMetadata(db.engine, is_iaas=is_iaas)
   # Consider if we should have separate versioning for each config.
   metadata['hammerdbcli_config_version'] = CONFIG_VERSION
   virtual_users_list = hammerdb.GetNumVirtualUsersList()

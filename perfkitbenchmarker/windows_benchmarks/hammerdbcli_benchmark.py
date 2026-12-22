@@ -375,7 +375,10 @@ def Prepare(benchmark_spec):
   assert db is not None
   vm = db.client_vm
   num_cpus = linux_hammerdb_benchmark.GetNumCpus(db)
-  linux_hammerdb.SetDefaultConfig(num_cpus)
+  linux_hammerdb.SetDefaultConfig(
+      num_cpus,
+      is_iaas=db.deployment_type == relational_db.DeploymentType.IAAS,
+  )
   vm.Install('hammerdb')
 
   retryable_exceptions = Exception
@@ -408,7 +411,7 @@ def Prepare(benchmark_spec):
 
       use_db_backup = False
 
-      is_azure = FLAGS.cloud == 'Azure' and FLAGS.use_managed_db
+      is_azure = FLAGS.cloud == 'Azure' and db.is_managed_db
       if not use_db_backup:
         if _IsSqlServerAoag(db):
           _CreateAoagDatabase(db, db_name)
@@ -475,7 +478,9 @@ def Run(benchmark_spec):
   assert db is not None
 
   script = hammerdb.HAMMERDB_SCRIPT.value
-  metadata = GetMetadata()
+  metadata = GetMetadata(
+      is_iaas=db.deployment_type == relational_db.DeploymentType.IAAS
+  )
   virtual_users_list = linux_hammerdb.GetNumVirtualUsersList()
   metadata['hammerdbcli_virtual_users_list'] = virtual_users_list
 
@@ -493,7 +498,7 @@ def Run(benchmark_spec):
           db.port,
           db.spec.database_password,
           db.spec.database_username,
-          FLAGS.cloud == 'Azure' and FLAGS.use_managed_db,
+          FLAGS.cloud == 'Azure' and db.is_managed_db,
       )
 
     linux_hammerdb_benchmark.PreRun(db)
@@ -539,8 +544,18 @@ def Run(benchmark_spec):
   return results
 
 
-def GetMetadata():
-  metadata = linux_hammerdb.GetMetadata(sql_engine_utils.SQLSERVER)
+def GetMetadata(is_iaas: bool) -> dict[str, Any]:
+  """Returns HammerDB metadata for Windows SQL Server runs.
+
+  Args:
+    is_iaas: Whether the target database runs on bare-VM IaaS.
+
+  Returns:
+    Dictionary of `hammerdbcli_*` metadata keys for SQL Server.
+  """
+  metadata = linux_hammerdb.GetMetadata(
+      sql_engine_utils.SQLSERVER, is_iaas=is_iaas
+  )
   # columnar engine not applicable to sqlserver.
   metadata.pop('hammerdbcli_load_tpch_tables_to_columnar_engine', None)
   return metadata

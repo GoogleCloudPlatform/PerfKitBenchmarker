@@ -252,20 +252,25 @@ def GetNumVirtualUsersList() -> list[int]:
   return [int(num_virtual_users) for num_virtual_users in HAMMERDB_NUM_VU.value]
 
 
-def SetDefaultConfig(num_cpus: int | None):
-  """Set the default configurations of unfilled flags."""
+def SetDefaultConfig(num_cpus: int | None, is_iaas: bool) -> None:
+  """Set the default configurations of unfilled flags.
+
+  Args:
+    num_cpus: CPU count of the target database, or `None` when unavailable.
+    is_iaas: Whether the database runs on bare-VM IaaS.
+  """
   if HAMMERDB_NUM_VU.value is None:
     if HAMMERDB_SCRIPT.value == HAMMERDB_SCRIPT_TPC_H:
       FLAGS.hammerdbcli_num_vu = ['1']
     elif HAMMERDB_SCRIPT.value == HAMMERDB_SCRIPT_TPC_C:
-      if FLAGS.use_managed_db or num_cpus is None:
+      if not is_iaas or num_cpus is None:
         FLAGS.hammerdbcli_num_vu = ['4']
       else:
         FLAGS.hammerdbcli_num_vu = [str(num_cpus * 2)]
   if HAMMERDB_BUILD_TPCC_NUM_VU.value is None:
     FLAGS.hammerdbcli_build_tpcc_num_vu = max(GetNumVirtualUsersList())
   if HAMMERDB_TPCC_NUM_WAREHOUSE.value is None:
-    if FLAGS.use_managed_db or num_cpus is None:
+    if not is_iaas or num_cpus is None:
       FLAGS.hammerdbcli_tpcc_num_warehouse = 5
     else:
       FLAGS.hammerdbcli_tpcc_num_warehouse = num_cpus * 25
@@ -1234,8 +1239,24 @@ def RunValidation(
   return scripts[-1].Run(vm, timeout=timeout) if scripts else ''
 
 
-def GetMetadata(db_engine: str) -> dict[str, Any]:
-  """Returns the meta data needed for hammerdb."""
+def GetMetadata(
+    db_engine: str, is_iaas: bool | None = None
+) -> dict[str, Any]:
+  """Returns metadata describing the HammerDB benchmark configuration.
+
+  Args:
+    db_engine: Target SQL engine identifier (for example `postgres` or
+      `sqlserver`).
+    is_iaas: Whether the database runs on bare-VM IaaS. Falls back to
+      `not FLAGS.use_managed_db` when `None`.
+
+  Returns:
+    Dictionary of `hammerdbcli_*` metadata keys describing the script, version,
+    virtual user list, optional `hammerdbcli_optimized_server_configuration`
+    for IaaS runs, and workload-specific TPC-C or TPC-H parameters.
+  """
+  if is_iaas is None:
+    is_iaas = not FLAGS.use_managed_db
   script = HAMMERDB_SCRIPT.value
   metadata: dict[str, Any] = {
       'hammerdbcli_script': script,
@@ -1243,7 +1264,7 @@ def GetMetadata(db_engine: str) -> dict[str, Any]:
 
   metadata['hammerdbcli_version'] = HAMMERDB_VERSION.value
   metadata['hammerdbcli_vu'] = GetNumVirtualUsersList()
-  if not FLAGS.use_managed_db and HAMMERDB_OPTIMIZED_SERVER_CONFIGURATION.value:
+  if is_iaas and HAMMERDB_OPTIMIZED_SERVER_CONFIGURATION.value:
     metadata['hammerdbcli_optimized_server_configuration'] = (
         HAMMERDB_OPTIMIZED_SERVER_CONFIGURATION.value
     )

@@ -24,6 +24,7 @@ from unittest import mock
 from absl import flags
 from perfkitbenchmarker import sample
 from perfkitbenchmarker import test_util
+from perfkitbenchmarker.linux_packages import hammerdb
 from perfkitbenchmarker.linux_packages.hammerdb import HammerdbBenchmarkError
 from perfkitbenchmarker.linux_packages.hammerdb import ParseResults
 from perfkitbenchmarker.linux_packages.hammerdb import ParseTpcCResults
@@ -844,6 +845,36 @@ class HammerdbcliTest(
     self.assertLen(ParseResults('tpc_h', TPCH_LOG, vm), 23)
     with self.assertRaises(HammerdbBenchmarkError):
       ParseResults('nonexistent', '', vm)
+
+  def testSetDefaultConfigUsesIsIaasOverFlag(self):
+    flags.FLAGS['use_managed_db'].parse(True)
+    flags.FLAGS['hammerdbcli_script'].parse(hammerdb.HAMMERDB_SCRIPT_TPC_C)
+    hammerdb.SetDefaultConfig(num_cpus=8, is_iaas=True)
+    self.assertEqual(hammerdb.HAMMERDB_NUM_VU.value, ['16'])
+    self.assertEqual(hammerdb.HAMMERDB_TPCC_NUM_WAREHOUSE.value, 200)
+
+  def testSetDefaultConfigUsesSmallDefaultsForNonIaas(self):
+    flags.FLAGS['use_managed_db'].parse(False)
+    flags.FLAGS['hammerdbcli_script'].parse(hammerdb.HAMMERDB_SCRIPT_TPC_C)
+    hammerdb.SetDefaultConfig(num_cpus=8, is_iaas=False)
+    self.assertEqual(hammerdb.HAMMERDB_NUM_VU.value, ['4'])
+    self.assertEqual(hammerdb.HAMMERDB_TPCC_NUM_WAREHOUSE.value, 5)
+
+  def testGetMetadataUsesIsIaasOverFlag(self):
+    flags.FLAGS['use_managed_db'].parse(False)
+    flags.FLAGS['hammerdbcli_optimized_server_configuration'].parse(
+        'minimum_recovery'
+    )
+    self.assertNotIn(
+        'hammerdbcli_optimized_server_configuration',
+        hammerdb.GetMetadata('postgres', is_iaas=False),
+    )
+    self.assertEqual(
+        hammerdb.GetMetadata('postgres', is_iaas=True)[
+            'hammerdbcli_optimized_server_configuration'
+        ],
+        'minimum_recovery',
+    )
 
 
 if __name__ == '__main__':
