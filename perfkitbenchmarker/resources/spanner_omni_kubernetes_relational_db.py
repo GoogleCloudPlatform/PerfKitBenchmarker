@@ -43,7 +43,6 @@ import time
 from typing import Any
 import urllib.request
 
-from absl import flags
 from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import db_util
 from perfkitbenchmarker import errors
@@ -65,11 +64,6 @@ _SERVICE_FQDN: str = f'{SERVICE_NAME}.{NAMESPACE}.svc'
 EXTERNAL_STORAGE_ID: str = 'backup-storage'
 PGADAPTER_PORT: int = pgadapter.DEFAULT_PORT
 _PGADAPTER_VERSION: str = '0.56.4'
-_PGADAPTER_JVM_ARGS = flags.DEFINE_string(
-    'spanner_omni_pgadapter_jvm_args',
-    '',
-    'Optional JVM heap and GC arguments passed to PGAdapter on the client VM.',
-)
 _PGADAPTER_MAX_SESSIONS: int = 5000
 _PGADAPTER_NUM_CHANNELS: int = 50
 _DATABASE_DIALECT: str = 'POSTGRESQL'
@@ -950,7 +944,9 @@ class SpannerOmniKubernetesRelationalDb(
         'omni_client_zone': self.client_zone,
         'omni_version': self.omni_version,
         'omni_chart_version': self.spec.chart_version,
-        'omni_pgadapter_jvm_args': _PGADAPTER_JVM_ARGS.value.strip() or None,
+        'omni_pgadapter_jvm_args': (
+            pgadapter.PGADAPTER_JVM_ARGS.value.strip() or None
+        ),
         'omni_backup_descriptor_id': self.spec.backup_descriptor_id,
         'omni_restore_duration_sec': self.restore_duration_sec,
     }
@@ -1904,7 +1900,7 @@ class SpannerOmniKubernetesRelationalDb(
       jdbc_parts.append(f'maxSessions={max(sessions, _PGADAPTER_MAX_SESSIONS)}')
     jdbc_parts.append(f'numChannels={_PGADAPTER_NUM_CHANNELS}')
     jvm_args = (
-        f'{_PGADAPTER_JVM_ARGS.value.strip()} '
+        f'{pgadapter.PGADAPTER_JVM_ARGS.value.strip()} '
         f'-Djavax.net.ssl.trustStore={_CLIENT_TRUSTSTORE_PATH} '
         f'-Djavax.net.ssl.trustStorePassword={_CLIENT_TRUSTSTORE_PASSWORD}'
     ).strip()

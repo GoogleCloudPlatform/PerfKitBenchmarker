@@ -38,9 +38,6 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.configs import benchmark_config_spec
 from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.linux_packages import pgadapter
-
-# Register GCP flags (such as --spanner_omni_gcs_backup_bucket) at import time
-# so PkbCommonTestCase's flagsaver snapshot preserves them across tests.
 from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.providers.gcp import google_kubernetes_engine
 from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db
@@ -1277,11 +1274,11 @@ class LifecycleTest(SpannerOmniKubernetesRelationalDbTestBase):
     self.assertEqual(metadata['omni_version'], '2026.r5')
     self.assertNotIn('omni_pgadapter_jvm_args', metadata)
 
-    with flagsaver.flagsaver(spanner_omni_pgadapter_jvm_args='  -Xms2g  '):
+    with flagsaver.flagsaver(pgadapter_jvm_args='  -Xms2g  '):
       self.assertEqual(
           cluster.GetResourceMetadata()['omni_pgadapter_jvm_args'], '-Xms2g'
       )
-    with flagsaver.flagsaver(spanner_omni_pgadapter_jvm_args='   '):
+    with flagsaver.flagsaver(pgadapter_jvm_args='   '):
       self.assertNotIn('omni_pgadapter_jvm_args', cluster.GetResourceMetadata())
 
   def testGetResourceMetadataWithoutClientVmRaises(self):
@@ -2111,9 +2108,7 @@ class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
     )
 
   @flagsaver.flagsaver(
-      spanner_omni_pgadapter_jvm_args=(
-          '-Xms8g -Xmx8g -XX:+UseG1GC -XX:ParallelGCThreads=8'
-      )
+      pgadapter_jvm_args='-Xms8g -Xmx8g -XX:+UseG1GC -XX:ParallelGCThreads=8'
   )
   def testStartPgAdapterSetsDefaultNumChannelsAndJvmArgs(self):
     pushed_passwords = []
@@ -2541,6 +2536,36 @@ class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
     )
 
     self.assertIn('nohup java -jar pgadapter.jar', self._StartCommand())
+
+  def testPgAdapterStartQuotesJvmArgs(self):
+    pgadapter.Start(
+        self.mock_client_vm,
+        database_name='benchbase',
+        endpoint='host:15000',
+        jdbc_props='type=omni',
+        username='admin',
+        jvm_args='-Xms2g "-Dlog.dir=/tmp/my logs;x"',
+    )
+
+    self.assertIn(
+        "nohup java -Xms2g '-Dlog.dir=/tmp/my logs;x' -jar pgadapter.jar",
+        self._StartCommand(),
+    )
+
+  def testPgAdapterStartRejectsInvalidJvmArgsBeforeStopping(self):
+    with self.assertRaisesRegex(
+        errors.Config.InvalidValue, 'Invalid --pgadapter_jvm_args'
+    ):
+      pgadapter.Start(
+          self.mock_client_vm,
+          database_name='benchbase',
+          endpoint='host:15000',
+          jdbc_props='type=omni',
+          username='admin',
+          jvm_args='-Xms2g "unterminated',
+      )
+
+    self.mock_client_vm.RemoteCommand.assert_not_called()
 
   @parameterized.named_parameters(
       ('semicolon', 'pw;extra=1'),

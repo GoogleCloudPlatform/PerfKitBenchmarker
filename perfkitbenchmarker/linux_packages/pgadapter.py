@@ -19,6 +19,7 @@ database. See https://cloud.google.com/spanner/docs/pgadapter.
 
 import shlex
 
+from absl import flags
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker import vm_util
@@ -30,6 +31,13 @@ PGADAPTER_URL = (
 )
 DEFAULT_PORT = 5432
 LOG_FILE = '/tmp/pgadapter.log'
+
+PGADAPTER_JVM_ARGS = flags.DEFINE_string(
+    'pgadapter_jvm_args',
+    '',
+    'Optional JVM heap and GC arguments passed to PGAdapter on the client VM'
+    ' by callers that opt in (currently `SpannerOmniKubernetesRelationalDb`).',
+)
 
 _READY_TIMEOUT_SEC = 60
 _PORT_FREE_TIMEOUT_SEC = 30
@@ -157,9 +165,17 @@ def Start(
     port: TCP port for PGAdapter to listen on.
 
   Raises:
+    errors.Config.InvalidValue: If `jvm_args` has unbalanced shell quoting.
     errors.Resource.CreationError: If `port` stays bound after stopping an older
       instance, the PGAdapter process exits early, or readiness checks time out.
   """
+  try:
+    java_cmd = shlex.join(['java', *shlex.split(jvm_args)])
+  except ValueError as e:
+    raise errors.Config.InvalidValue(
+        f'Invalid --pgadapter_jvm_args value: {e}'
+    ) from e
+
   Stop(vm, port=port)
   try:
     _WaitForPortFree(vm, port)
@@ -169,7 +185,6 @@ def Start(
         f'Port {port} did not become free after stopping PGAdapter: {detail}'
     ) from e
 
-  java_cmd = f'java {jvm_args.strip()}' if jvm_args.strip() else 'java'
   start_cmd = (
       f'nohup {java_cmd} -jar pgadapter.jar -dir /tmp'
       f' -s {port} -d {shlex.quote(database_name)}'

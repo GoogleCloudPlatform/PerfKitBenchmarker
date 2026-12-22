@@ -18,7 +18,6 @@ import unittest
 from unittest import mock
 
 from absl import flags
-from absl.testing import flagsaver
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import relational_db_spec
@@ -117,13 +116,11 @@ class GcpSpannerOmniKubernetesRelationalDbTest(
         gcp_spanner_omni_kubernetes_relational_db.GcpSpannerOmniKubernetesRelationalDbSpec,
     )
 
-  @flagsaver.flagsaver(spanner_omni_gcs_backup_bucket='bucket')
-  def testGcpFlagsOverrideSpec(self):
-    FLAGS['spanner_omni_gcs_backup_bucket'].present = 1
-
-    omni_spec = _Spec(gcs_backup_bucket='other')
-
-    self.assertEqual(omni_spec.gcs_backup_bucket, 'bucket')
+  def testGcsBackupBucketConfiguredViaSpecOnly(self):
+    self.assertNotIn('spanner_omni_gcs_backup_bucket', FLAGS)
+    self.assertEqual(
+        _Spec(gcs_backup_bucket='bucket').gcs_backup_bucket, 'bucket'
+    )
 
   def testGcpSpecRejectsBackupWithoutBucket(self):
     with self.assertRaisesRegex(

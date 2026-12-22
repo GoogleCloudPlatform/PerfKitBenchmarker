@@ -39,12 +39,6 @@ from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db
 from perfkitbenchmarker.resources import spanner_omni_kubernetes_relational_db_spec
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
 
-_SPANNER_OMNI_GCS_BACKUP_BUCKET = flags.DEFINE_string(
-    'spanner_omni_gcs_backup_bucket',
-    None,
-    'GCS bucket name for Spanner Omni external backup storage.',
-)
-
 # Secret Manager secret version resource name, e.g.
 # projects/my-project/secrets/my-secret/versions/latest.
 _SECRET_MANAGER_VERSION_RE = re.compile(
@@ -86,12 +80,12 @@ class GcpSpannerOmniKubernetesRelationalDbSpec(
       )
       if self.gcs_backup_bucket and '/' in self.gcs_backup_bucket:
         raise errors.Config.InvalidValue(
-            'spanner_omni_gcs_backup_bucket must be a bucket name without an'
+            'gcs_backup_bucket must be a bucket name without an'
             f' object path prefix, got {self.gcs_backup_bucket!r}.'
         )
     if self.backup_descriptor_id and not self.gcs_backup_bucket:
       raise errors.Config.InvalidValue(
-          'spanner_omni_gcs_backup_bucket must be set when restoring a backup.'
+          'gcs_backup_bucket must be set when restoring a backup.'
       )
 
   @classmethod
@@ -102,16 +96,6 @@ class GcpSpannerOmniKubernetesRelationalDbSpec(
         {'default': None, 'none_ok': True},
     )
     return result
-
-  @classmethod
-  def _ApplyFlags(
-      cls, config_values: dict[str, Any], flag_values: flags.FlagValues
-  ) -> None:
-    super()._ApplyFlags(config_values, flag_values)
-    if flag_values[_SPANNER_OMNI_GCS_BACKUP_BUCKET.name].present:
-      config_values['gcs_backup_bucket'] = flag_values[
-          _SPANNER_OMNI_GCS_BACKUP_BUCKET.name
-      ].value
 
 
 def _VerifyGcsBackupBucketAccess(bucket_name: str) -> None:

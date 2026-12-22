@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Init file for the resources package for ResourceType & SpecClasses."""
+
 from perfkitbenchmarker import import_util
+# Eagerly register lightweight, SDK-free resource flags before flag parsing
+# while keeping LoadModules() lazy (mirroring providers/__init__.py).
+from perfkitbenchmarker.resources import spanner_omni_flags  # pylint: disable=unused-import
 
 
 def LoadModules():

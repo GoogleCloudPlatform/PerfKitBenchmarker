@@ -30,107 +30,27 @@ from typing import Any
 from absl import flags
 from perfkitbenchmarker import kubernetes_relational_db_spec
 from perfkitbenchmarker.configs import option_decoders
+from perfkitbenchmarker.resources import spanner_omni_flags
 
-FLAGS = flags.FLAGS
-
-ZONES = flags.DEFINE_list(
-    'spanner_omni_zones',
-    None,
-    'Comma-separated subset of the container_cluster zones to deploy Spanner'
-    ' Omni onto. Overrides the container_cluster zones. Defaults to the'
-    ' container_cluster zones.',
-)
-CHART_URI = flags.DEFINE_string(
-    'spanner_omni_chart_uri',
-    'oci://us-docker.pkg.dev/spanner-omni/charts/spanner-omni',
-    'Helm chart URI or local directory path for Spanner Omni.',
-)
-CHART_VERSION = flags.DEFINE_string(
-    'spanner_omni_chart_version',
-    None,
-    'Optional Helm chart version for Spanner Omni. Defaults to None (latest).',
-)
-OMNI_VERSION = flags.DEFINE_string(
-    'spanner_omni_version',
-    None,
-    'Optional Spanner Omni release version tag for the CLI and Helm image.tag.'
-    ' Defaults to None (dynamically resolves the latest release from'
-    ' gs://spanner-omni).',
-)
 DEFAULT_REPLICAS_PER_ZONE: int = 3
-REPLICAS_PER_ZONE = flags.DEFINE_integer(
-    'spanner_omni_replicas_per_zone',
-    None,
-    'Number of Spanner Omni servers per zone (must match the'
-    ' container_cluster node count per zone). Defaults to the'
-    ' container_cluster node count per zone.',
-    lower_bound=1,
-)
 # Helm chart default, capped at the number of servers per zone.
 DEFAULT_ROOT_SERVERS_PER_ZONE: int = 3
-ROOT_SERVERS_PER_ZONE = flags.DEFINE_integer(
-    'spanner_omni_root_servers_per_zone',
-    None,
-    'Number of Spanner Omni root servers per zone (Helm'
-    ' deployment.rootServersPerZone). Defaults to min(3, servers per zone);'
-    ' must not exceed the number of servers per zone.',
-    lower_bound=1,
-)
-CPU_REQUEST = flags.DEFINE_string(
-    'spanner_omni_cpu_request',
-    '7',
-    'CPU request and limit per Spanner Omni pod.',
-)
-MEMORY_REQUEST = flags.DEFINE_string(
-    'spanner_omni_memory_request',
-    '23Gi',
-    'Memory request and limit per Spanner Omni pod.',
-)
-DATA_DISK_SIZE = flags.DEFINE_string(
-    'spanner_omni_data_disk_size',
-    '1200Gi',
-    'Size of the data PVC per Spanner Omni pod.',
-)
-LOGS_DISK_SIZE = flags.DEFINE_string(
-    'spanner_omni_logs_disk_size',
-    '200Gi',
-    'Size of the logs PVC per Spanner Omni pod.',
-)
-BACKUP_DESCRIPTOR_ID = flags.DEFINE_string(
-    'spanner_omni_backup_descriptor_id',
-    None,
-    'Backup descriptor ID in external storage to import and restore from.',
-)
-RUN_ANALYZE = flags.DEFINE_bool(
-    'spanner_omni_run_analyze',
-    True,
-    'Whether to run ANALYZE on the Spanner Omni database after loading or'
-    ' restoring it.',
-)
-LICENSE_URI = flags.DEFINE_string(
-    'spanner_omni_license_uri',
-    None,
-    'Location of the Spanner Omni license key: a provider secret ID (on GCP,'
-    ' a Secret Manager version such as'
-    ' projects/<project>/secrets/<secret>/versions/latest) or a local file'
-    ' path.',
-)
 
 # Maps spec option names to the flags that override them.
 _FLAG_OVERRIDES: dict[str, flags.FlagHolder[Any]] = {
-    'zones': ZONES,
-    'chart_uri': CHART_URI,
-    'chart_version': CHART_VERSION,
-    'version': OMNI_VERSION,
-    'replicas_per_zone': REPLICAS_PER_ZONE,
-    'root_servers_per_zone': ROOT_SERVERS_PER_ZONE,
-    'cpu_request': CPU_REQUEST,
-    'memory_request': MEMORY_REQUEST,
-    'data_disk_size': DATA_DISK_SIZE,
-    'logs_disk_size': LOGS_DISK_SIZE,
-    'backup_descriptor_id': BACKUP_DESCRIPTOR_ID,
-    'run_analyze': RUN_ANALYZE,
-    'license_uri': LICENSE_URI,
+    'zones': spanner_omni_flags.ZONES,
+    'chart_uri': spanner_omni_flags.CHART_URI,
+    'chart_version': spanner_omni_flags.CHART_VERSION,
+    'version': spanner_omni_flags.OMNI_VERSION,
+    'replicas_per_zone': spanner_omni_flags.REPLICAS_PER_ZONE,
+    'root_servers_per_zone': spanner_omni_flags.ROOT_SERVERS_PER_ZONE,
+    'cpu_request': spanner_omni_flags.CPU_REQUEST,
+    'memory_request': spanner_omni_flags.MEMORY_REQUEST,
+    'data_disk_size': spanner_omni_flags.DATA_DISK_SIZE,
+    'logs_disk_size': spanner_omni_flags.LOGS_DISK_SIZE,
+    'backup_descriptor_id': spanner_omni_flags.BACKUP_DESCRIPTOR_ID,
+    'run_analyze': spanner_omni_flags.RUN_ANALYZE,
+    'license_uri': spanner_omni_flags.LICENSE_URI,
 }
 
 _DEFAULT_NONE_STRING = (
@@ -220,30 +140,30 @@ class SpannerOmniKubernetesRelationalDbSpec(
         ),
         'cpu_request': (
             option_decoders.StringDecoder,
-            {'default': CPU_REQUEST.default},
+            {'default': spanner_omni_flags.CPU_REQUEST.default},
         ),
         'memory_request': (
             option_decoders.StringDecoder,
-            {'default': MEMORY_REQUEST.default},
+            {'default': spanner_omni_flags.MEMORY_REQUEST.default},
         ),
         'data_disk_size': (
             option_decoders.StringDecoder,
-            {'default': DATA_DISK_SIZE.default},
+            {'default': spanner_omni_flags.DATA_DISK_SIZE.default},
         ),
         'logs_disk_size': (
             option_decoders.StringDecoder,
-            {'default': LOGS_DISK_SIZE.default},
+            {'default': spanner_omni_flags.LOGS_DISK_SIZE.default},
         ),
         'chart_uri': (
             option_decoders.StringDecoder,
-            {'default': CHART_URI.default},
+            {'default': spanner_omni_flags.CHART_URI.default},
         ),
         'chart_version': _DEFAULT_NONE_STRING,
         'version': _DEFAULT_NONE_STRING,
         'backup_descriptor_id': _DEFAULT_NONE_STRING,
         'run_analyze': (
             option_decoders.BooleanDecoder,
-            {'default': RUN_ANALYZE.default},
+            {'default': spanner_omni_flags.RUN_ANALYZE.default},
         ),
         'license_uri': _DEFAULT_NONE_STRING,
     })
