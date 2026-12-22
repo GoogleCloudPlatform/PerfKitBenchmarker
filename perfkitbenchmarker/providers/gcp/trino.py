@@ -18,6 +18,7 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import util
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -38,7 +39,7 @@ def _MemoryToString(memory: float) -> str:
   return f'{round(memory)}G'
 
 
-class TrinoClientInterface(edw_service.EdwClientInterface):
+class TrinoClientInterface(edw_client_interface.EdwClientInterface):
   """Python Client Interface class for Trino."""
 
   def __init__(
@@ -56,25 +57,11 @@ class TrinoClientInterface(edw_service.EdwClientInterface):
   def Prepare(self, package_name: str) -> None:
     """Prepares the client vm to execute query."""
     # Install dependencies for driver
-    self.client_vm.Install('pip')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'sudo apt-get -qq update && DEBIAN_FRONTEND=noninteractive sudo apt-get'
-        ' -qq install python3.12-venv'
-    )
-    self.client_vm.RemoteCommand('python3 -m venv .venv')  # pyrefly: ignore[missing-attribute]
-    self.client_vm.RemoteCommand(  # pyrefly: ignore[missing-attribute]
-        'source .venv/bin/activate && pip install trino absl-py'
-    )
+    self._PreparePythonVenv(['trino', 'absl-py'])
 
     # Push driver script to client vm
     self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
         os.path.join(_TRINO_PYTHON_CLIENT_DIR, _TRINO_PYTHON_CLIENT_FILE)
-    )
-    self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
-        os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
-        )
     )
 
   def _RunClientCommand(self, command: str, additional_args: list[str]) -> str:

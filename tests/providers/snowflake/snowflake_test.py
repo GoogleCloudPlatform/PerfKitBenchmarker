@@ -87,9 +87,9 @@ class SnowflakeCaTest(pkb_common_test_case.PkbCommonTestCase):
     client.client_vm = mock_vm
     client.Prepare('edw_common')
     mock_vm.PushDataFile.assert_has_calls([
+        mock.call('edw/common/clients/python/edw_python_driver_lib.py'),
         mock.call('edw/snowflake/clients/python/sf_ca_common.py'),
         mock.call('edw/snowflake/clients/python/sf_ca_driver.py'),
-        mock.call('edw/common/clients/python/edw_python_driver_lib.py'),
     ])
     mock_vm.InstallPreprovisionedPackageData.assert_called_once_with(
         'edw_common', ['snowflake_keyfile.p8'], ''

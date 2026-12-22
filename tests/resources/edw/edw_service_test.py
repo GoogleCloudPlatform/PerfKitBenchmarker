@@ -21,6 +21,7 @@ from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
 from perfkitbenchmarker.configs import benchmark_config_spec
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 from tests import pkb_common_test_case
 
@@ -259,7 +260,7 @@ class EdwServiceTest(pkb_common_test_case.PkbCommonTestCase):
     )
 
   def testTryExecuteQueryCatchesRemoteCommandError(self) -> None:
-    class TestClientInterface(edw_service.EdwClientInterface):
+    class TestClientInterface(edw_client_interface.EdwClientInterface):
 
       def ExecuteQuery(self, query_name: str, print_results: bool = False):
         raise edw_service.errors.VirtualMachine.RemoteCommandError(
@@ -277,7 +278,7 @@ class EdwServiceTest(pkb_common_test_case.PkbCommonTestCase):
     self.assertEqual(details, {})
 
   def testTryExecuteQueryRaisesOtherExceptions(self) -> None:
-    class TestClientInterface(edw_service.EdwClientInterface):
+    class TestClientInterface(edw_client_interface.EdwClientInterface):
 
       def ExecuteQuery(self, query_name: str, print_results: bool = False):
         raise RuntimeError('Unexpected failure')
@@ -398,6 +399,60 @@ class BaseClaudeConversationalAnalyticsClientInterfaceTest(
     self.client.client_vm.RemoteCommand.assert_called_once_with(
         'run_ca --query_file=./q.txt', suppress_logging=True
     )
+
+  def testPreparePythonVenvInstallsPackages(self):
+    class TestClientInterface(edw_client_interface.EdwClientInterface):
+      pass
+
+    client = TestClientInterface()
+    client.client_vm = mock.MagicMock()
+    client._PreparePythonVenv(['pkg-a', 'pkg-b'])
+
+    client.client_vm.Install.assert_called_once_with('pip')
+    self.assertEqual(
+        client.client_vm.RemoteCommand.call_args_list,
+        [
+            mock.call(
+                'sudo apt-get -qq update && DEBIAN_FRONTEND=noninteractive'
+                ' sudo apt-get -qq install python3.12-venv'
+            ),
+            mock.call('python3 -m venv .venv'),
+            mock.call('source .venv/bin/activate && pip install pkg-a pkg-b'),
+        ],
+    )
+    client.client_vm.PushDataFile.assert_called_once_with(
+        'edw/common/clients/python/edw_python_driver_lib.py'
+    )
+
+  def testPreparePythonVenvQuotesShellMetacharacters(self):
+    class TestClientInterface(edw_client_interface.EdwClientInterface):
+      pass
+
+    client = TestClientInterface()
+    client.client_vm = mock.MagicMock()
+    client._PreparePythonVenv(
+        ['pkg>=1.0', 'snowflake-connector-python[pandas]']
+    )
+
+    self.assertEqual(
+        client.client_vm.RemoteCommand.call_args_list[-1],
+        mock.call(
+            "source .venv/bin/activate && pip install 'pkg>=1.0'"
+            " 'snowflake-connector-python[pandas]'"
+        ),
+    )
+
+  def testPreparePythonVenvRejectsInvalidPackageSpecifiers(self):
+    class TestClientInterface(edw_client_interface.EdwClientInterface):
+      pass
+
+    client = TestClientInterface()
+    client.client_vm = mock.MagicMock()
+    for invalid_packages in ([''], ['-e', 'pkg-a']):
+      with self.subTest(invalid_packages=invalid_packages):
+        with self.assertRaises(ValueError):
+          client._PreparePythonVenv(invalid_packages)
+    client.client_vm.Install.assert_not_called()
 
 
 if __name__ == '__main__':
