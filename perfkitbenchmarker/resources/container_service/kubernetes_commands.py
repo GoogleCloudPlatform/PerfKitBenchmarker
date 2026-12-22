@@ -8,8 +8,11 @@ import ipaddress
 import json
 import logging
 import multiprocessing
+from multiprocessing import synchronize
+import os
 import queue as py_queue
 import re
+import signal
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Sequence
 from absl import flags
@@ -22,6 +25,11 @@ from perfkitbenchmarker.sample import Sample
 import yaml
 
 FLAGS = flags.FLAGS
+
+_MULTI_WAIT_CHILD_TIMEOUT_BUFFER_SECONDS = 3600
+_MULTI_WAIT_SETUP_TIMEOUT_SECONDS = 5.0
+_MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS = 5.0
+_MULTI_WAIT_POLL_INTERVAL_SECONDS = 0.5
 
 
 def ApplyManifest(
@@ -156,6 +164,63 @@ def WaitForResource(
   kubectl.RunKubectlCommand(run_cmd, timeout=timeout + 10, **kwargs)
 
 
+def _SignalProcessGroup(pgid: int, sig: int) -> bool:
+  """Sends `sig` to process group `pgid`; returns False if it is absent."""
+  try:
+    os.killpg(pgid, sig)
+    return True
+  except ProcessLookupError:
+    return False
+
+
+def _TerminateWaitProcess(
+    proc: multiprocessing.Process,
+    ready: synchronize.Event,
+    use_process_groups: bool,
+) -> None:
+  """Terminates a wait worker process and any descendant subprocesses.
+
+  Args:
+    proc: Started worker process to terminate and join.
+    ready: Event set by the worker once it has called `os.setsid()` and reset
+      `SIGTERM` to `SIG_DFL`.
+    use_process_groups: Whether workers run in isolated POSIX process groups.
+  """
+  pid = proc.pid
+  if use_process_groups and pid is not None:
+    # Wait for `os.setsid()` and `SIG_DFL` before signaling so we neither
+    # trigger an inherited `SIGTERM` handler nor miss the worker's new group.
+    setup_deadline = time.monotonic() + _MULTI_WAIT_SETUP_TIMEOUT_SECONDS
+    while not ready.is_set() and proc.is_alive():
+      remaining = setup_deadline - time.monotonic()
+      if remaining <= 0:
+        break
+      ready.wait(timeout=min(_MULTI_WAIT_POLL_INTERVAL_SECONDS, remaining))
+
+    if ready.is_set():
+      _SignalProcessGroup(pid, signal.SIGTERM)
+      terminate_deadline = (
+          time.monotonic() + _MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS
+      )
+      proc.join(timeout=_MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS)
+      while _SignalProcessGroup(pid, 0):
+        remaining = terminate_deadline - time.monotonic()
+        if remaining <= 0:
+          _SignalProcessGroup(pid, signal.SIGKILL)
+          break
+        time.sleep(min(_MULTI_WAIT_POLL_INTERVAL_SECONDS, remaining))
+      if proc.is_alive():
+        proc.join(timeout=_MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS)
+      return
+
+  if proc.is_alive():
+    proc.terminate()
+    proc.join(timeout=_MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS)
+  if proc.is_alive():
+    proc.kill()
+  proc.join(timeout=_MULTI_WAIT_TERMINATE_TIMEOUT_SECONDS)
+
+
 def WaitForResourceForMultiConditions(
     resource_name: str,
     conditions: Iterable[str],
@@ -165,34 +230,51 @@ def WaitForResourceForMultiConditions(
     extra_args: list[str] | None = None,
 ) -> str:
   """Waits for multiple conditions on a Kubernetes resource (eg: deployment, pod)."""
+  use_process_groups = not vm_util.RunningOnWindows()
 
-  def _WrappedWait(condition: str, queue: multiprocessing.Queue):
+  def _WrappedWait(
+      wait_condition: str,
+      queue: multiprocessing.Queue,
+      ready: synchronize.Event,
+  ):
+    if use_process_groups:
+      # Start a new session so terminating the worker's process group also
+      # kills subprocess trees (e.g., `/usr/bin/time` wrapping `kubectl`).
+      os.setsid()
+      # Reset SIGTERM so parent-installed handlers do not run when cancelling a
+      # losing waiter.
+      signal.signal(signal.SIGTERM, signal.SIG_DFL)
+      ready.set()
     try:
       WaitForResource(
           resource_name,
-          condition,
+          wait_condition,
           namespace,
-          60 * 60 * 24 * 7,  # Handle timeouts within PKB instead
+          # Let `queue.get` enforce `timeout` while bounding orphan lifetime if
+          # this process exits without running cleanup (e.g., on SIGKILL).
+          timeout + _MULTI_WAIT_CHILD_TIMEOUT_BUFFER_SECONDS,
           wait_for_all,
           '',
           extra_args,
           suppress_logging=True,
       )
-      queue.put((condition, None))
+      queue.put((wait_condition, None))
     except Exception as e:  # pylint: disable=broad-except
       # Handle all exceptions and will raise it in main thread.
-      queue.put((condition, e))
+      queue.put((wait_condition, e))
 
   queue = multiprocessing.Queue()
-  processes = []
-
-  for condition in conditions:
-    proc = multiprocessing.Process(target=_WrappedWait, args=(condition, queue))
-    proc.daemon = True
-    proc.start()
-    processes.append(proc)
-
+  workers: list[tuple[multiprocessing.Process, synchronize.Event]] = []
   try:
+    for wait_condition in conditions:
+      ready = multiprocessing.Event()
+      proc = multiprocessing.Process(
+          target=_WrappedWait, args=(wait_condition, queue, ready)
+      )
+      proc.daemon = True
+      proc.start()
+      workers.append((proc, ready))
+
     # Wait for any one of the conditions to be met or timeout.
     condition, exc = queue.get(timeout=timeout + 1)
     if exc is None:
@@ -203,12 +285,11 @@ def WaitForResourceForMultiConditions(
         f'Timed out waiting for conditions on resource {resource_name}:'
         f' {conditions} '
     )
-
-  # Terminate any remaining waiting processes.
-  for proc in processes:
-    if proc.is_alive():
-      proc.terminate()
-    proc.join()
+  finally:
+    for proc, ready in workers:
+      _TerminateWaitProcess(proc, ready, use_process_groups)
+    queue.close()
+    queue.cancel_join_thread()
 
   # TODO: cl/783410635 - Consider to raise the exception in child thread as
   # well for easier debugging.
