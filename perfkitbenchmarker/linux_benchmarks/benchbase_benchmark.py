@@ -41,12 +41,21 @@ benchbase:
   relational_db:
     cloud: AWS
     engine: aurora-dsql-postgres
+    database_name: benchbase
     db_spec:
       GCP:
         machine_type: db-n1-standard-16
         zone: us-central1-f
       AWS:
         zone: us-east-1a
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-8
+          zone: us-central1-a,us-central1-b,us-central1-f
+          boot_disk_size: 100
     vm_groups:
       default:
         os_type: ubuntu2404
@@ -108,17 +117,8 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
     benchmark_spec: The benchmark specification. Contains all data that is
       required to run the benchmark.
   """
-  PrepareDb(benchmark_spec, benchmark_spec.relational_db)
-
-
-def PrepareDb(benchmark_spec: bm_spec.BenchmarkSpec, db: Any) -> None:
-  """Prepares BenchBase against an explicit database resource.
-
-  Args:
-    benchmark_spec: The benchmark specification.
-    db: Database resource exposing `RunDDLQuery` / `RunSqlQuery` and optional
-      `spanner_restored` attribute.
-  """
+  db = benchmark_spec.relational_db
+  assert db is not None
   vms = benchmark_spec.vms
   client_vm = vms[0]
 
@@ -159,6 +159,7 @@ def PrepareDb(benchmark_spec: bm_spec.BenchmarkSpec, db: Any) -> None:
     db.RunDDLQuery(
         'ANALYZE;', timeout=_SPANNER_ANALYZE_TIMEOUT, async_proc=True
     )
+    db.RefreshConnection()
   elif FLAGS.db_engine == sql_engine_utils.AURORA_DSQL_POSTGRES:
     queries = [
         'ANALYZE public.customer;',
@@ -184,21 +185,8 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> List[sample.Sample]:
   Returns:
     A list of sample.Sample objects.
   """
-  return RunDb(benchmark_spec, benchmark_spec.relational_db)
-
-
-def RunDb(
-    benchmark_spec: bm_spec.BenchmarkSpec, db: Any
-) -> List[sample.Sample]:
-  """Runs the BenchBase benchmark against an explicit database resource.
-
-  Args:
-    benchmark_spec: The benchmark specification.
-    db: Database resource exposing `GetResourceMetadata()`.
-
-  Returns:
-    A list of sample.Sample objects.
-  """
+  db = benchmark_spec.relational_db
+  assert db is not None
   client_vm = benchmark_spec.vms[0]
   profile: str = (
       'postgres'

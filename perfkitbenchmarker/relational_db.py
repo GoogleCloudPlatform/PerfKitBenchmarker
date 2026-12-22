@@ -421,6 +421,14 @@ class BaseRelationalDb(resource.BaseResource):
   def client_vm(self, client_vm):
     self._client_vm = client_vm
 
+  def RefreshConnection(self) -> None:
+    """Refreshes client-side connection state after heavy prepare operations.
+
+    Subclasses (such as Kubernetes-hosted databases whose pods may reschedule
+    during data loading or `ANALYZE`) can override this to re-resolve endpoints
+    and restart local proxies like PGAdapter. Default is a no-op.
+    """
+
   def _GetDbConnectionProperties(
       self,
   ) -> sql_engine_utils.DbConnectionProperties:

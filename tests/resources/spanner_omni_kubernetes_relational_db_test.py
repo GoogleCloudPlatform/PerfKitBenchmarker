@@ -1395,8 +1395,16 @@ class LifecycleTest(SpannerOmniKubernetesRelationalDbTestBase):
     self.assertEqual(metadata['omni_zones'], _ZONES)
     self.assertEqual(metadata['omni_replicas_per_zone'], 1)
     self.assertEqual(metadata['omni_root_servers_per_zone'], 1)
+    self.assertEqual(metadata['engine'], cluster.spec.engine)
+    self.assertEqual(metadata['deployment_type'], 'kubernetes')
+    self.assertFalse(metadata['use_managed_db'])
+    self.assertNotIn('db_engine', metadata)
     for key in metadata:
-      self.assertTrue(key.startswith('omni_') or key == 'db_engine', key)
+      self.assertTrue(
+          key.startswith('omni_')
+          or key in {'engine', 'deployment_type', 'use_managed_db'},
+          key,
+      )
     self.assertEqual(metadata['omni_storage_class'], 'fake-storage-class')
     self.assertEqual(metadata['omni_cluster_machine_type'], 'c4-standard-8')
     self.assertEqual(metadata['omni_client_machine_type'], 'n2-standard-32')
@@ -2714,6 +2722,34 @@ class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
 
     self.assertNotIn(bad_password, str(ctx.exception))
     self.mock_client_vm.PushFile.assert_not_called()
+
+  def testRefreshConnectionRefreshesAllClientVms(self):
+    second_vm = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True, spec_set=False
+    )
+    second_vm.name = 'pkb-client-1'
+    cluster = self._ConstructNoVms(_Spec())
+    cluster.SetVms({'clients': [self.mock_client_vm, second_vm]})
+    cluster._admin_password = 'generated-password'
+
+    with (
+        mock.patch.object(
+            cluster, 'WaitForPodsReady', autospec=True
+        ) as mock_wait,
+        mock.patch.object(
+            cluster, 'StartPgAdapter', autospec=True
+        ) as mock_start,
+    ):
+      cluster.RefreshConnection()
+
+    mock_wait.assert_called_once_with()
+    self.assertCountEqual(
+        mock_start.call_args_list,
+        [
+            mock.call(self.mock_client_vm, cluster.database_name),
+            mock.call(second_vm, cluster.database_name),
+        ],
+    )
 
 
 if __name__ == '__main__':

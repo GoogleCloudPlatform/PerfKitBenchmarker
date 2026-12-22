@@ -42,9 +42,6 @@ class BenchbaseBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     self.mock_benchmark_spec.relational_db.GetResourceMetadata.return_value = {}
     self.mock_benchmark_spec.relational_db.cluster_id = 'cluster'
     self.mock_benchmark_spec.relational_db.region = 'region'
-    self.mock_load_config = self.enter_context(
-        mock.patch.object(configs, 'LoadConfig', autospec=True)
-    )
     self.mock_create_config = self.enter_context(
         mock.patch.object(benchbase, 'CreateConfigFile', autospec=True)
     )
@@ -54,12 +51,23 @@ class BenchbaseBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
 
   def test_get_config(self):
     user_config = {'key': 'value'}
-    benchbase_benchmark.GetConfig(user_config)
-    self.mock_load_config.assert_called_once_with(
+    with mock.patch.object(
+        configs, 'LoadConfig', autospec=True
+    ) as mock_load_config:
+      benchbase_benchmark.GetConfig(user_config)
+    mock_load_config.assert_called_once_with(
         benchbase_benchmark.BENCHMARK_CONFIG,
         user_config,
         benchbase_benchmark.BENCHMARK_NAME,
     )
+
+  def test_benchmark_config_defaults_database_name_to_benchbase(self):
+    loaded = configs.LoadConfig(
+        benchbase_benchmark.BENCHMARK_CONFIG,
+        {},
+        benchbase_benchmark.BENCHMARK_NAME,
+    )
+    self.assertEqual(loaded['relational_db']['database_name'], 'benchbase')
 
   @flagsaver.flagsaver(db_engine=sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES)
   def test_prepare_spanner_omni_postgres_loads(self):
@@ -69,6 +77,10 @@ class BenchbaseBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     self.mock_create_config.assert_called_once_with(self.mock_vm)
     self.assertIn('-P postgres', self.mock_vm.RemoteCommand.call_args[0][0])
     self.mock_benchmark_spec.relational_db.RunDDLQuery.assert_called_once()
+    (
+        self.mock_benchmark_spec.relational_db.RefreshConnection
+        .assert_called_once_with()
+    )
 
   @flagsaver.flagsaver(db_engine=sql_engine_utils.SPANNER_POSTGRES)
   def test_prepare_spanner_postgres_loads(self):
@@ -85,6 +97,10 @@ class BenchbaseBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
     self.assertIn('-P postgres', self.mock_vm.RemoteCommand.call_args[0][0])
     self.mock_benchmark_spec.relational_db.RunDDLQuery.assert_called_once_with(
         'ANALYZE;', timeout=timeout, async_proc=True
+    )
+    (
+        self.mock_benchmark_spec.relational_db.RefreshConnection
+        .assert_called_once_with()
     )
 
   @flagsaver.flagsaver(

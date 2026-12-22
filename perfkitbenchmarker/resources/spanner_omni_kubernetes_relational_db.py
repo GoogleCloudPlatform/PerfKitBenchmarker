@@ -929,7 +929,9 @@ class SpannerOmniKubernetesRelationalDb(
     primary_client = self.client_vms_query_tools[0].vm
     assert primary_client is not None
     metadata.update({
-        'db_engine': sql_engine_utils.SPANNER_POSTGRES,
+        'engine': self.spec.engine,
+        'deployment_type': str(self.deployment_type),
+        'use_managed_db': self.is_managed_db,
         'omni_zones': ','.join(self.zones),
         'omni_chart_uri': self.spec.chart_uri,
         'omni_replicas_per_zone': self.replicas_per_zone,
@@ -1872,6 +1874,16 @@ class SpannerOmniKubernetesRelationalDb(
         password,
     )
     state.password_pushed = True
+
+  def RefreshConnection(self) -> None:
+    """Re-resolves pod endpoints and restarts PGAdapter on all client VMs."""
+    self.WaitForPodsReady()
+    if len(self.client_vms) > 1:
+      self._GetAdminPassword()
+    background_tasks.RunThreaded(
+        lambda vm: self.StartPgAdapter(vm, self.database_name),
+        self.client_vms,
+    )
 
   def StopPgAdapter(
       self, client_vm: virtual_machine.BaseVirtualMachine
