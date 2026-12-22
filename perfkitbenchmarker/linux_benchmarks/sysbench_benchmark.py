@@ -188,6 +188,14 @@ sysbench:
   relational_db:
     engine: mysql
     enable_freeze_restore: True
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-8
+          zone: us-central1-a,us-central1-b,us-central1-f
+          boot_disk_size: 100
     db_spec:
       GCP:
         machine_type: db-n1-standard-16
@@ -666,7 +674,7 @@ def _GetDatabaseSize(db):
   # Spanner doesn't yet support pg_database_size.
   # See https://cloud.google.com/spanner/quotas#instance_limits. Spanner
   # supports 4TB per node, so use that number for now.
-  elif db.spec.engine == sql_engine_utils.SPANNER_POSTGRES:
+  elif db_engine_type == sql_engine_utils.SPANNER_POSTGRES:
     size_mb = 4096000 * db.nodes
   else:
     raise errors.Benchmarks.RunError(
@@ -908,6 +916,7 @@ def Run(benchmark_spec):
   collector = sample.SampleGroupCollector()
   client_vms = benchmark_spec.vm_groups['clients']
   db = benchmark_spec.relational_db
+  db.RefreshConnection()
 
   for thread_count in FLAGS.sysbench_run_threads:
     metadata = CreateMetadataFromFlags()

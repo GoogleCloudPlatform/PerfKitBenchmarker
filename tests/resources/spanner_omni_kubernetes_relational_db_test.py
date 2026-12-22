@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import base64
+import datetime
 import io
 import itertools
 import json
@@ -888,6 +889,7 @@ class LifecycleTest(SpannerOmniKubernetesRelationalDbTestBase):
     cluster.Create()
 
     self.assertTrue(cluster.spanner_restored)
+    self.assertTrue(cluster.restored)
     metadata = cluster.GetResourceMetadata()
     self.assertTrue(metadata['omni_restored_from_backup'])
     self.assertGreaterEqual(metadata['omni_restore_duration_sec'], 0.0)
@@ -1661,6 +1663,7 @@ class CliTest(SpannerOmniKubernetesRelationalDbTestBase):
     cluster._RestoreDatabaseFromBackup('benchbase')
 
     self.assertTrue(cluster.spanner_restored)
+    self.assertTrue(cluster.restored)
     self.assertEqual(cluster.pod_endpoints[0], ('spanner-a-rt-0', '10.68.0.99'))
     self.assertFalse(
         cluster._GetClientVmState(self.mock_client_vm).hosts_configured
@@ -1699,6 +1702,7 @@ class CliTest(SpannerOmniKubernetesRelationalDbTestBase):
     cluster._RestoreDatabaseFromBackup('benchbase')
 
     self.assertTrue(cluster.spanner_restored)
+    self.assertTrue(cluster.restored)
     self.assertEqual(mock_kubectl.call_count, 9)
     self.assertEqual(mock_login.call_count, 2)
 
@@ -1735,6 +1739,7 @@ class CliTest(SpannerOmniKubernetesRelationalDbTestBase):
     cluster._RestoreDatabaseFromBackup('benchbase')
 
     self.assertTrue(cluster.spanner_restored)
+    self.assertTrue(cluster.restored)
 
   def testRestoreEmptyErrorRaisesWhenDatabaseDoesNotExist(self):
     self._MockKubectl(
@@ -2518,6 +2523,141 @@ class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
     self.assertIn(
         r'jsonpath={.data.ca-api\.crt}', self.mock_kubectl.call_args.args[0]
     )
+
+  def testDeleteDatabaseIgnoresNotFound(self):
+    self.mock_kubectl.return_value = (
+        '',
+        'ERROR: NOT_FOUND: Database not found: sbtest',
+        1,
+    )
+    self._NewCluster().DeleteDatabase('sbtest')
+    self.assertIn('delete', self.mock_kubectl.call_args[0][0])
+
+  def testDeleteDatabaseRetriesTransientError(self):
+    self.mock_kubectl.side_effect = [
+        ('', 'ERROR: UNAVAILABLE: transient', 1),
+        ('deleted sbtest', '', 0),
+    ]
+    self._NewCluster().DeleteDatabase('sbtest')
+    self.assertEqual(self.mock_kubectl.call_count, 2)
+
+  def testDeleteDatabaseRaisesAfterRetryExhaustion(self):
+    self.mock_kubectl.return_value = (
+        '',
+        'ERROR: UNAVAILABLE: backend unreachable',
+        1,
+    )
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        'Failed to delete Spanner Omni database',
+    ):
+      self._NewCluster().DeleteDatabase('sbtest')
+    self.assertEqual(
+        self.mock_kubectl.call_count,
+        spanner_omni_kubernetes_relational_db._SPANNER_CLI_MAX_ATTEMPTS,
+    )
+
+  def testDeleteDatabaseRaisesOnFailure(self):
+    self.mock_kubectl.return_value = (
+        '',
+        'ERROR: PERMISSION_DENIED: access denied',
+        1,
+    )
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        'Failed to delete Spanner Omni database',
+    ) as cm:
+      self._NewCluster().DeleteDatabase('sbtest')
+    self.assertNotIsInstance(
+        cm.exception,
+        (
+            errors.VirtualMachine.RemoteCommandError,
+            errors.VmUtil.IssueCommandError,
+        ),
+    )
+    self.assertEqual(self.mock_kubectl.call_count, 1)
+
+  def testDeleteDatabaseRaisesOnUnrelatedNotFound(self):
+    self.mock_kubectl.return_value = (
+        '',
+        'ERROR: NOT_FOUND: deployment not found',
+        1,
+    )
+    with self.assertRaisesRegex(
+        errors.Benchmarks.PrepareException,
+        'Failed to delete Spanner Omni database',
+    ):
+      self._NewCluster().DeleteDatabase('sbtest')
+
+  def testRelationalDbHooksForSysbench(self):
+    cluster = self._NewCluster()
+    self.assertEqual(cluster.database, 'benchbase')
+    self.assertEqual(cluster.engine_type, 'spanner-postgres')
+    self.assertFalse(cluster.user_managed)
+    self.assertFalse(cluster.restored)
+    self.assertEqual(cluster.nodes, 3)
+    now = datetime.datetime(2026, 1, 1)
+    self.assertEqual(cluster.CollectMetrics(now, now), [])
+    cluster.UpdateCapacityForLoad()
+    cluster.UpdateCapacityForRun()
+
+  def testCreateDatabaseRestartsPgAdapterAfterDeleteDatabase(self):
+    second_vm = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True, spec_set=False
+    )
+    second_vm.name = 'pkb-client-1'
+
+    cluster = self._NewCluster()
+    cluster.SetVms({'clients': [self.mock_client_vm, second_vm]})
+    cluster.pod_endpoints = [('spanner-a-rt-0', '10.68.0.5')]
+    cluster._admin_password = 'generated-password'
+    cluster._GetClientVmState(self.mock_client_vm).tools_installed = True
+    cluster._GetClientVmState(second_vm).tools_installed = True
+
+    with (
+        mock.patch.object(
+            cluster,
+            '_RunAuthenticatedCli',
+            autospec=True,
+            return_value=('ok', '', 0),
+        ),
+        mock.patch.object(
+            cluster, 'StartPgAdapter', autospec=True
+        ) as mock_start,
+    ):
+      cluster.DeleteDatabase('sbtest')
+      cluster.CreateDatabase('sbtest')
+      # Second CreateDatabase without another DeleteDatabase does not restart.
+      cluster.CreateDatabase('sbtest')
+
+    self.assertCountEqual(
+        mock_start.call_args_list,
+        [
+            mock.call(self.mock_client_vm, 'sbtest'),
+            mock.call(second_vm, 'sbtest'),
+        ],
+    )
+
+  def testDeleteDatabaseNotFoundDoesNotTriggerPgAdapterRestart(self):
+    cluster = self._NewCluster()
+    cluster._GetClientVmState(self.mock_client_vm).tools_installed = True
+    with (
+        mock.patch.object(
+            cluster,
+            '_RunAuthenticatedCli',
+            autospec=True,
+            side_effect=[
+                ('', 'NOT_FOUND: database sbtest does not exist', 1),
+                ('ok', '', 0),
+            ],
+        ),
+        mock.patch.object(
+            cluster, 'StartPgAdapter', autospec=True
+        ) as mock_start,
+    ):
+      cluster.DeleteDatabase('sbtest')
+      cluster.CreateDatabase('sbtest')
+    mock_start.assert_not_called()
 
   def testQueryToolsConnect(self):
     cluster = self._NewCluster()

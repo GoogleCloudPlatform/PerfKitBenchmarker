@@ -411,6 +411,7 @@ class SpannerOmniKubernetesRelationalDb(
     self._admin_password: str | None = None
     self._ca_cert_pem: bytes | None = None
     self._bound_pv_names: list[str] = []
+    self._deleted_databases: set[str] = set()
     self._client_vm_states: dict[str, _ClientVmState] = {}
 
   @staticmethod
@@ -595,6 +596,16 @@ class SpannerOmniKubernetesRelationalDb(
         spanner_omni_kubernetes_relational_db_spec.DEFAULT_ROOT_SERVERS_PER_ZONE,
         self.replicas_per_zone,
     )
+
+  @property
+  def nodes(self) -> int:
+    """Total Spanner Omni server replicas across zones."""
+    return max(len(self.zones), 1) * self.replicas_per_zone
+
+  @property
+  def database(self) -> str:
+    """Database name (`sysbench_benchmark` hook)."""
+    return self.database_name
 
   @property
   def cluster_machine_type(self) -> str | None:
@@ -1438,11 +1449,56 @@ class SpannerOmniKubernetesRelationalDb(
       )
 
     try:
-      return _Create()
+      result = _Create()
     except vm_util.RetryError as e:
       raise errors.Resource.CreationError(
           f'Timed out creating Spanner Omni database {database_name!r}: {e}'
       ) from e
+    if database_name in self._deleted_databases:
+      self._deleted_databases.discard(database_name)
+      # PGAdapter caches a multiplexed session pool bound to the deleted
+      # database instance. Restart PGAdapter on already-configured client VMs
+      # so queries against the recreated database do not fail with
+      # `Database not found`.
+      installed_vms = [
+          vm
+          for vm in self.client_vms
+          if self._GetClientVmState(vm).tools_installed
+      ]
+      if len(installed_vms) > 1:
+        self._GetAdminPassword()
+      background_tasks.RunThreaded(
+          lambda vm: self.StartPgAdapter(vm, database_name), installed_vms
+      )
+    return result
+
+  def DeleteDatabase(self, database_name: str) -> tuple[str, str]:
+    """Deletes `database_name` via the Spanner Omni CLI; missing is a no-op.
+
+    Args:
+      database_name: Name of the database to delete.
+
+    Returns:
+      Empty `(stdout, stderr)` tuple after deletion or if already absent.
+
+    Raises:
+      errors.Benchmarks.PrepareException: If deleting `database_name` fails for
+        any reason other than `NOT_FOUND` (raises `PrepareException` rather than
+        `IssueCommandError` so `sysbench_benchmark` does not treat real delete
+        failures as a missing database and load on stale data).
+    """
+    try:
+      self._RunRetryableCliCommand(
+          ['databases', 'delete', database_name, '--quiet']
+      )
+    except errors.Resource.CreationError as e:
+      if _IsNotFoundError(str(e), database_name):
+        return ('', '')
+      raise errors.Benchmarks.PrepareException(
+          f'Failed to delete Spanner Omni database {database_name!r}: {e}'
+      ) from e
+    self._deleted_databases.add(database_name)
+    return ('', '')
 
   def _DatabaseExists(self, database_name: str) -> bool:
     """Returns True if `databases describe` confirms `database_name` exists."""
@@ -1621,6 +1677,7 @@ class SpannerOmniKubernetesRelationalDb(
     self._WaitUntilResourceReady('databases', database_name)
     self.restore_duration_sec = round(time.monotonic() - start_time, 2)
     self.spanner_restored = True
+    self.restored = True
     # Pods may have been rescheduled during a long restore.
     self.WaitForPodsReady()
 

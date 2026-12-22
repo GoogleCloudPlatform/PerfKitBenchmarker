@@ -559,6 +559,33 @@ class SysbenchRunTestCase(pkb_common_test_case.PkbCommonTestCase):
         places=4,
     )
 
+  def testGetDatabaseSizeUsesEngineTypeForSpannerOmni(self):
+    mock_db = mock.Mock()
+    mock_db.spec.engine = sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
+    mock_db.engine_type = sql_engine_utils.SPANNER_POSTGRES
+    mock_db.nodes = 3
+    self.assertEqual(sysbench_benchmark._GetDatabaseSize(mock_db), 4096000 * 3)
+
+  def testRunCallsRefreshConnection(self):
+    benchmark_spec = mock.Mock()
+    benchmark_spec.vm_groups = {'clients': [mock.Mock()]}
+    mock_db = mock.Mock()
+    benchmark_spec.relational_db = mock_db
+    with flagsaver.flagsaver(sysbench_run_threads=[4]):
+      self.enter_context(
+          mock.patch.object(
+              sysbench_benchmark, '_GetDatabaseSize', return_value=100
+          )
+      )
+      mock_db.GetResourceMetadata.return_value = {}
+      mock_db.CollectMetrics.return_value = []
+      self.enter_context(
+          mock.patch.object(sysbench_benchmark, '_RunSysbench', return_value=[])
+      )
+      sysbench_benchmark.Run(benchmark_spec)
+
+    mock_db.RefreshConnection.assert_called_once_with()
+
 
 if __name__ == '__main__':
   unittest.main()
