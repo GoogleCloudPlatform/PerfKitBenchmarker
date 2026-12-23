@@ -30,6 +30,7 @@ from perfkitbenchmarker import data
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -54,7 +55,7 @@ SNOWFLAKE_CA_AGENT = flags.DEFINE_string(
 )
 
 
-class SnowflakeClientInterface(edw_service.EdwClientInterface):
+class SnowflakeClientInterface(edw_client_interface.EdwClientInterface):
   """Base client interface for Snowflake."""
 
   warehouse: str
@@ -242,8 +243,8 @@ class PythonClientInterface(SnowflakeClientInterface):
     )
     self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
 
@@ -339,8 +340,8 @@ class _BaseSnowflakeCaClientInterface(
 
     self.client_vm.PushDataFile(
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
     self._PreparePrivateKey(package_name)

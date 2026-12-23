@@ -31,6 +31,7 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.aws import aws_cluster_parameter_group
 from perfkitbenchmarker.providers.aws import aws_cluster_subnet_group
 from perfkitbenchmarker.providers.aws import util
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -76,7 +77,7 @@ def GetDefaultRegion():
 
 def GetRedshiftClientInterface(
     database: str, user: str, password: str
-) -> edw_service.EdwClientInterface:
+) -> edw_client_interface.EdwClientInterface:
   """Builds and Returns the requested Redshift client Interface.
 
   Args:
@@ -97,7 +98,7 @@ def GetRedshiftClientInterface(
   raise RuntimeError('Unknown Redshift Client Interface requested.')
 
 
-class CliClientInterface(edw_service.EdwClientInterface):
+class CliClientInterface(edw_client_interface.EdwClientInterface):
   """Command Line Client Interface class for Redshift.
 
   Uses the native Redshift client that ships with pgbench.
@@ -189,7 +190,7 @@ class CliClientInterface(edw_service.EdwClientInterface):
     return {'client': FLAGS.redshift_client_interface}
 
 
-class JdbcClientInterface(edw_service.EdwClientInterface):
+class JdbcClientInterface(edw_client_interface.EdwClientInterface):
   """Native JDBC Client Interface class for Redshift.
 
   https://docs.aws.amazon.com/redshift/latest/mgmt/jdbc20-install.html

@@ -24,6 +24,7 @@ from perfkitbenchmarker import benchmark_spec as bm_spec
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker.linux_packages import mcp_toolbox_for_db
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -112,7 +113,7 @@ def _InjectLookerClientSecret(
   client_vm.RemoteCommand(inject_cmd)
 
 
-class PythonClientInterface(edw_service.EdwClientInterface):
+class PythonClientInterface(edw_client_interface.EdwClientInterface):
   """Python Client Interface class for Looker."""
 
   def __init__(
@@ -166,8 +167,8 @@ class PythonClientInterface(edw_service.EdwClientInterface):
     )
     self.client_vm.PushDataFile(
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
 
@@ -365,7 +366,7 @@ class ClaudeConversationalAnalyticsClientInterface(
     # Push Claude driver script to claude_dir
     self.client_vm.PushDataFile(
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
             CLAUDE_PYTHON_DRIVER_FILE,
         ),
         os.path.join(self.claude_dir, CLAUDE_PYTHON_DRIVER_FILE),
@@ -373,7 +374,8 @@ class ClaudeConversationalAnalyticsClientInterface(
 
     # Copy edw_python_driver_lib.py to claude_dir
     self.client_vm.RemoteCommand(
-        f'cp {os.path.join(home_dir, edw_service.EDW_PYTHON_DRIVER_LIB_FILE)}'
+        'cp'
+        f' {os.path.join(home_dir, edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE)}'
         f' {self.claude_dir}'
     )
 

@@ -24,7 +24,7 @@ import os
 from absl import flags
 from perfkitbenchmarker import configs
 from perfkitbenchmarker.resources.edw import edw_benchmark_results_aggregator as results_aggregator
-from perfkitbenchmarker.resources.edw import edw_service
+from perfkitbenchmarker.resources.edw import edw_client_interface
 
 BENCHMARK_NAME = 'edw_benchmark'
 
@@ -95,7 +95,7 @@ def Run(benchmark_spec):
 
   # Default to executing just the sample query if no queries are provided.
   all_queries = FLAGS.edw_power_queries.split(',') or [
-      os.path.basename(edw_service.SAMPLE_QUERY_PATH)
+      os.path.basename(edw_client_interface.SAMPLE_QUERY_PATH)
   ]
 
   # Accumulator for the entire benchmark's performance

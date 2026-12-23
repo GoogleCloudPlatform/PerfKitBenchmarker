@@ -18,6 +18,7 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import util
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -38,7 +39,7 @@ def _MemoryToString(memory: float) -> str:
   return f'{round(memory)}G'
 
 
-class TrinoClientInterface(edw_service.EdwClientInterface):
+class TrinoClientInterface(edw_client_interface.EdwClientInterface):
   """Python Client Interface class for Trino."""
 
   def __init__(
@@ -72,8 +73,8 @@ class TrinoClientInterface(edw_service.EdwClientInterface):
     )
     self.client_vm.PushDataFile(  # pyrefly: ignore[missing-attribute]
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
 

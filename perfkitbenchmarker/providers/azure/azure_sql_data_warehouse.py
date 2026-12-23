@@ -26,6 +26,7 @@ from perfkitbenchmarker import data
 from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers import azure
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 
@@ -44,7 +45,7 @@ def GetSqlDataWarehouseClientInterface(
     user: str,
     password: str,
     resource_group: str,
-) -> edw_service.EdwClientInterface:
+) -> edw_client_interface.EdwClientInterface:
   """Builds and Returns the requested SqlDataWarehouse client Interface.
 
   Args:
@@ -72,7 +73,7 @@ def GetSqlDataWarehouseClientInterface(
   raise RuntimeError('Unknown SqlDataWarehouse Client Interface requested.')
 
 
-class CliClientInterface(edw_service.EdwClientInterface):
+class CliClientInterface(edw_client_interface.EdwClientInterface):
   """Command Line Client Interface class for Azure SqlDataWarehouse.
 
   Uses the native SqlDataWarehouse client that ships with the Azure CLI.
@@ -195,7 +196,7 @@ class CliClientInterface(edw_service.EdwClientInterface):
     return {'client': FLAGS.sqldatawarehouse_client_interface}
 
 
-class JdbcClientInterface(edw_service.EdwClientInterface):
+class JdbcClientInterface(edw_client_interface.EdwClientInterface):
   """JDBC Client Interface class for Azure SqlDataWarehouse.
 
   Attributes:

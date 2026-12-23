@@ -18,6 +18,7 @@ from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import util
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
+from perfkitbenchmarker.resources.edw import edw_client_interface
 from perfkitbenchmarker.resources.edw import edw_service
 
 FLAGS = flags.FLAGS
@@ -25,7 +26,7 @@ FLAGS = flags.FLAGS
 _BYTES_PER_GB = 1024 * 1024 * 1024
 
 
-class ClickhouseClientInterface(edw_service.EdwClientInterface):
+class ClickhouseClientInterface(edw_client_interface.EdwClientInterface):
   """Python Client Interface class for ClickHouse."""
 
   def __init__(
@@ -74,8 +75,8 @@ class ClickhouseClientInterface(edw_service.EdwClientInterface):
     )
     self.client_vm.PushDataFile(
         os.path.join(
-            edw_service.EDW_PYTHON_DRIVER_LIB_DIR,
-            edw_service.EDW_PYTHON_DRIVER_LIB_FILE,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_DIR,
+            edw_client_interface.EDW_PYTHON_DRIVER_LIB_FILE,
         )
     )
 
@@ -186,7 +187,7 @@ class Clickhouse(edw_service.EdwService):
     # https://clickhouse.com/docs/guides/sizing-and-hardware-recommendations
     # default cpu & replicas off memory & shards.
     self.memory: int = edw_service.CLICKHOUSE_MEMORY.value
-    self.cpu: float = (edw_service.CLICKHOUSE_CPU.value or self.memory / 4.0)
+    self.cpu: float = edw_service.CLICKHOUSE_CPU.value or self.memory / 4.0
     self.num_shards: int = edw_service.CLICKHOUSE_NUM_SHARDS.value
     self.num_replicas: int = (
         edw_service.CLICKHOUSE_NUM_REPLICAS.value or 3 * self.num_shards
