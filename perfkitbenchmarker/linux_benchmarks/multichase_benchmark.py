@@ -256,6 +256,26 @@ _NUMA_BIND_MODE = flags.DEFINE_enum(
     'that --membind is strict, so pair this with a '
     '--multichase_memory_size_max that fits in a single node.',
 )
+_MULTILOAD_NUMACTL_OPTIONS = flags.DEFINE_string(
+    'multiload_numactl_options',
+    '',
+    'If provided, numactl is used to control memory placement and process '
+    'CPU affinity when executing multiload. Examples: "--localalloc" or '
+    '"--cpunodebind=0 --membind=1". If CPU affinity is restricted, pair '
+    'with --multiload_thread_count (or use --multiload_numa_bind_mode).',
+)
+_MULTILOAD_NUMA_BIND_MODE = flags.DEFINE_enum(
+    'multiload_numa_bind_mode',
+    None,
+    [_NUMA_BIND_LOCAL, _NUMA_BIND_MAX_DISTANCE],
+    'If set, overrides --multiload_numactl_options with options derived from '
+    'the NUMA distance matrix the VM reports, matching '
+    '--multichase_numa_bind_mode semantics ("local" or "max_distance"). '
+    'When --multiload_thread_count is unset, defaults to the number of vCPUs '
+    'on the bound CPU node. Note that --membind is strict and multiload '
+    'allocates --multiload_buffer_size per thread, so ensure '
+    '(threads * buffer_size) fits in a single NUMA node.',
+)
 flags.DEFINE_string(
     'multichase_additional_flags',
     '-T 8m -L',
@@ -386,13 +406,18 @@ def Run(benchmark_spec):
   samples = []
   if _MULTICHASE in FLAGS.multichase_benchmarks:
     samples.extend(RunMultichase(benchmark_spec))
+  # TODO(user): Split multiload into a separate benchmark so multichase
+  # and multiload can share placement flags instead of duplicating them.
   if _MULTILOAD in FLAGS.multichase_benchmarks:
     if _WARMUP_ITERATIONS.value:
-      RunMultiload(benchmark_spec, num_samples=_WARMUP_ITERATIONS.value)
+      RunMultiload(
+          benchmark_spec,
+          num_samples=_WARMUP_ITERATIONS.value,
+          buffer_size=FLAGS.multiload_buffer_size,
+      )
     samples.extend(
         RunMultiload(
             benchmark_spec,
-            FLAGS.multiload_thread_count,
             FLAGS.multiload_num_samples,
             FLAGS.multiload_buffer_size,
             FLAGS.multiload_delay,
@@ -400,31 +425,59 @@ def Run(benchmark_spec):
         )
     )
     if not FLAGS.skip_default_multiload_run:
-      samples.extend(RunMultiload(benchmark_spec))
+      samples.extend(
+          RunMultiload(
+              benchmark_spec,
+              buffer_size=FLAGS.multiload_buffer_size,
+          )
+      )
   return samples
 
 
-def _ResolveNumactlOptions(vm) -> str:
+def _ResolveNumactlOptions(
+    vm,
+    bind_mode_flag: flags.FlagHolder[str | None] = _NUMA_BIND_MODE,
+    raw_options: str | None = None,
+) -> str:
   """Returns the numactl options to prefix multichase/multiload with.
 
-  Honors --multichase_numa_bind_mode when set, otherwise passes
-  --multichase_numactl_options straight through.
+  Honors `bind_mode_flag` when set, otherwise passes `raw_options` (defaulting
+  to `--multichase_numactl_options`) straight through.
 
   Args:
     vm: VirtualMachine the benchmark runs on.
+    bind_mode_flag: Enum flag holder specifying `'local'` or `'max_distance'`.
+    raw_options: Explicit `numactl` option string to use when `bind_mode_flag`
+      is unset, or `None` to fall back to `FLAGS.multichase_numactl_options`.
 
   Returns:
-    The numactl option string, or '' for no numactl at all.
-  """
-  if not _NUMA_BIND_MODE.value:
-    return FLAGS.multichase_numactl_options
+    The `numactl` option string, or `''` for no `numactl` at all.
 
-  # multichase pins thread N to the Nth CPU it is allowed to run on, so with no
-  # further restriction thread 0 always lands on the lowest-numbered node that
-  # has CPUs. Make that explicit so the memory binding below is relative to a
-  # known node.
-  cpu_node = min(numactl.GetNuma(vm))
-  if _NUMA_BIND_MODE.value == _NUMA_BIND_LOCAL:
+  Raises:
+    errors.Benchmarks.RunError: If the VM reports no NUMA nodes with available
+      CPUs, or if `max_distance` cannot find any NUMA node with memory in the
+      distance matrix.
+  """
+  bind_mode = bind_mode_flag.value
+  if not bind_mode:
+    return (
+        FLAGS.multichase_numactl_options
+        if raw_options is None
+        else raw_options.strip()
+    )
+
+  numa_cpus = {node: cpus for node, cpus in numactl.GetNuma(vm).items() if cpus}
+  if not numa_cpus:
+    raise errors.Benchmarks.RunError(
+        f'Cannot honor --{bind_mode_flag.name}={bind_mode}: the VM reports no'
+        ' NUMA nodes with available CPUs.'
+    )
+  # multichase/multiload pin thread N to the Nth CPU they are allowed to run on,
+  # so with no further restriction thread 0 always lands on the lowest-numbered
+  # node that has CPUs. Make that explicit so the memory binding below is
+  # relative to a known node.
+  cpu_node = min(numa_cpus)
+  if bind_mode == _NUMA_BIND_LOCAL:
     memory_node = cpu_node
   else:
     distances = numactl.GetNumaDistances(vm).get(cpu_node, {})
@@ -434,8 +487,8 @@ def _ResolveNumactlOptions(vm) -> str:
     candidates = [node for node in distances if memory_sizes.get(node)]
     if not candidates:
       raise errors.Benchmarks.RunError(
-          'Cannot honor --multichase_numa_bind_mode=max_distance: the VM '
-          'reports no NUMA distance matrix or no nodes with memory.'
+          f'Cannot honor --{bind_mode_flag.name}=max_distance: the VM reports'
+          ' no NUMA distance matrix or no nodes with memory.'
       )
     # Ties are common (AMD reports one flat distance for every remote node);
     # break them on the highest node index for a stable, reproducible choice.
@@ -551,7 +604,6 @@ def RunMultichase(benchmark_spec):
 
 def RunMultiload(
     benchmark_spec,
-    num_threads=None,
     num_samples=50,
     buffer_size='1G',
     delay=0,
@@ -561,8 +613,6 @@ def RunMultiload(
 
   Args:
     benchmark_spec: BenchmarkSpec.
-    num_threads: Number of CPU threads to use for the benchmark. If None, use
-      number of CPUs on the machine.
     num_samples: Number of multiload samples to collect.
     buffer_size: Memory buffer size.
     delay: Time delay.
@@ -575,18 +625,24 @@ def RunMultiload(
   vm = benchmark_spec.vms[0]
   vm_state = getattr(vm, _BENCHMARK_SPECIFIC_VM_STATE_ATTR)
 
-  base_cmd = []
-  if FLAGS.multichase_numactl_options:
-    base_cmd.extend(('numactl', FLAGS.multichase_numactl_options))
-
+  numactl_options = _ResolveNumactlOptions(
+      vm, _MULTILOAD_NUMA_BIND_MODE, _MULTILOAD_NUMACTL_OPTIONS.value
+  )
   multiload_path = posixpath.join(vm_state.multichase_dir, 'multiload')
+  num_threads = FLAGS.multiload_thread_count
   if not num_threads:
-    num_threads = vm.NumCpusForBenchmark()
+    if _MULTILOAD_NUMA_BIND_MODE.value:
+      numa_cpus = {n: c for n, c in numactl.GetNuma(vm).items() if c}
+      num_threads = numa_cpus[min(numa_cpus)]
+    else:
+      num_threads = vm.NumCpusForBenchmark()
 
   run_cmd = (
       f'{multiload_path} -t {num_threads} -n {num_samples} -m {buffer_size} -d'
       f' {delay} -l {traffic_pattern}'
   )
+  if numactl_options:
+    run_cmd = f'numactl {numactl_options} {run_cmd}'
   stdout, _ = vm.RemoteCommand(run_cmd)
   lines = stdout.strip().splitlines()
   header = [h.strip() for h in re.split(r',\s*', lines[0])]
@@ -596,12 +652,18 @@ def RunMultiload(
   load_max_mibs = int(result_dict['LdMaxMibs'])
   metadata = {
       'multichase_version': multichase.GIT_VERSION,
-      'numactl_options': FLAGS.multichase_numactl_options,
+      'numactl_options': numactl_options or None,
       'num_samples': num_samples,
       'buffer_size': buffer_size,
       'delay': delay,
       'traffic_pattern': traffic_pattern,
   }
+  distances = numactl.GetNumaDistances(vm)
+  if distances:
+    first_node = min(distances)
+    metadata['numa_node0_distances'] = numactl.FormatNumaDistances(
+        distances[first_node]
+    )
   metadata.update(result_dict)
   samples.append(
       sample.Sample('LdAvgMibs', load_avg_mibs, 'Mibs', metadata.copy())

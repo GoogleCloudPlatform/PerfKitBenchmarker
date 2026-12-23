@@ -548,6 +548,10 @@
 -   Add `--aws_disk_encryption` flag (default `True`) to encrypt AWS EBS boot
     and data volumes on creation, and report resource-based `ebs_encrypted` VM
     metadata from EC2 `describe-volumes`.
+-   Add `--multiload_numactl_options` and `--multiload_numa_bind_mode` flags to
+    `multichase_benchmark` to control `numactl` placement for `multiload`, and
+    forward `--multiload_thread_count` and `--multiload_buffer_size` to warmup
+    and default `multiload` runs.
 
 ### Bug fixes and maintenance updates:
 
