@@ -91,6 +91,8 @@ cassandra_stress_lssd:
     os_type: ubuntu2404
     openjdk_version: 17
     lssd_workload_precondition_disk: True
+    cassandra_stress_publish_time_series: True
+    cassandra_stress_publish_op_type_metrics: True
     iostat: True
     sar: False
 """
