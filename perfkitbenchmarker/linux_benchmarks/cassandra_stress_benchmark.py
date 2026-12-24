@@ -35,6 +35,7 @@ import copy
 import dataclasses
 import logging
 import math
+import os
 import posixpath
 import re
 import time
@@ -309,6 +310,22 @@ CASSANDRA_CREATE_SNAPSHOT = flags.DEFINE_bool(
     ' automatically restore that clean snapshot when present.',
 )
 
+CASSANDRA_STRESS_PUBLISH_TIME_SERIES = flags.DEFINE_bool(
+    'cassandra_stress_publish_time_series',
+    False,
+    'When True, parses per-interval progress rows from the pulled'
+    ' cassandra-stress result log and publishes client_*_time_series samples'
+    ' (op rate, latency percentiles, and errors) grouped by operation type.',
+)
+
+CASSANDRA_STRESS_PUBLISH_OP_TYPE_METRICS = flags.DEFINE_bool(
+    'cassandra_stress_publish_op_type_metrics',
+    False,
+    'When True, also publishes separate per-operation-type summary metrics'
+    ' (e.g. "read latency 99th percentile", "write op rate") parsed from the'
+    ' bracketed [READ: ..., WRITE: ...] suffix in cassandra-stress Results.',
+)
+
 FLAGS = flags.FLAGS
 
 BENCHMARK_NAME = 'cassandra_stress'
@@ -394,6 +411,23 @@ AGGREGATED_METRICS = frozenset({
 })
 # Maximum value will be chosen between client vms.
 MAXIMUM_METRICS = frozenset({'latency max'})
+_AGGREGATED_METRICS_LOWER = frozenset({m.lower() for m in AGGREGATED_METRICS})
+# Maps cassandra-stress progress CSV column headers to (metric_suffix, unit).
+_TIME_SERIES_COLUMNS: Mapping[str, tuple[str, str]] = (
+    immutabledict.immutabledict({
+        'op/s': ('op_rate', 'operations per second'),
+        'mean': ('latency_mean', 'ms'),
+        'med': ('latency_median', 'ms'),
+        '.95': ('latency_p95', 'ms'),
+        '.99': ('latency_p99', 'ms'),
+        '.999': ('latency_p999', 'ms'),
+        'max': ('latency_max', 'ms'),
+        'errors': ('errors', ''),
+    })
+)
+_OP_TYPE_ENTRY_RE = re.compile(
+    r'([A-Za-z0-9_-]+)\s*:\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)'
+)
 THREAD_INCREMENT_COUNT = 50
 MAX_MEDIAN_LATENCY_MS = 20
 MAX_ACCEPTED_COMPACTION_TIME = 30
@@ -1111,6 +1145,139 @@ def _ParseResultRow(row: str) -> tuple[str, float] | None:
   return (metric_name, metric_value)
 
 
+def ParseOpTypeResp(resp: str) -> dict[str, dict[str, float]]:
+  """Parses per-operation-type breakdowns from cassandra-stress Results lines.
+
+  For example, ``Op rate : 24,155 op/s [READ: 18,116 op/s, WRITE: 6,039 op/s]``
+  yields ``{'read': {'op rate': 18116.0}, 'write': {'op rate': 6039.0}}``.
+
+  Args:
+    resp: Text containing the cassandra-stress Results summary block.
+
+  Returns:
+    Mapping of lowercase operation type to ``{metric_name: value}``.
+  """
+  by_op: dict[str, dict[str, float]] = collections.defaultdict(dict)
+  for row in resp.splitlines():
+    if '[' not in row or ']' not in row:
+      continue
+    try:
+      metric_name = regex_util.ExtractGroup('(.*) :', row, 1).lower().strip()
+    except regex_util.NoMatchError:
+      continue
+    if metric_name not in RESULTS_METRICS:
+      continue
+    bracket = row[row.index('[') + 1 : row.rindex(']')]
+    for match in _OP_TYPE_ENTRY_RE.finditer(bracket):
+      op_type = match.group(1).lower()
+      val = float(match.group(2).replace(',', ''))
+      by_op[op_type][metric_name] = val
+  return dict(by_op)
+
+
+def ParseTimeSeries(content: str) -> dict[str, dict[str, list[float]]]:
+  """Parses per-interval progress rows from a cassandra-stress log file.
+
+  Column indices are discovered from the ``type, total ops, op/s, ...`` header
+  row so differences across Cassandra versions are handled safely. Parsing stops
+  once the final ``Results:`` summary block begins.
+
+  Args:
+    content: Full text of a cassandra-stress log file.
+
+  Returns:
+    Mapping of lowercase operation type (e.g. ``'total'``, ``'read'``,
+    ``'write'``) to column-name -> ordered list of floats, including ``'time'``.
+  """
+  col_index: dict[str, int] | None = None
+  series: dict[str, dict[str, list[float]]] = {}
+  for raw_line in content.splitlines():
+    line = raw_line.strip()
+    if not line:
+      continue
+    if line == 'Results:':
+      break
+    parts = [p.strip() for p in line.split(',')]
+    if parts[0].lower() == 'type' and 'op/s' in parts and 'time' in parts:
+      col_index = {name.lower(): idx for idx, name in enumerate(parts)}
+      continue
+    if col_index is None or 'time' not in col_index:
+      continue
+    time_idx = col_index['time']
+    if len(parts) <= time_idx:
+      continue
+    try:
+      elapsed = float(parts[time_idx])
+    except ValueError:
+      continue
+    if not math.isfinite(elapsed):
+      continue
+    op_type = parts[0].lower()
+    if not op_type:
+      continue
+    parsed_vals: dict[str, float] = {}
+    valid_row = True
+    for col_name in _TIME_SERIES_COLUMNS:
+      idx = col_index.get(col_name)
+      if idx is None or idx >= len(parts):
+        continue
+      raw_val = parts[idx].replace(',', '')
+      try:
+        val = float(raw_val)
+      except ValueError:
+        valid_row = False
+        break
+      parsed_vals[col_name] = val if math.isfinite(val) else 0.0
+    if not valid_row:
+      continue
+    op_bucket = series.setdefault(op_type, collections.defaultdict(list))
+    op_bucket['time'].append(elapsed)
+    for col_name, val in parsed_vals.items():
+      op_bucket[col_name].append(val)
+  return {op: dict(cols) for op, cols in series.items()}
+
+
+def _BuildTimeSeriesSamples(
+    ts_by_op: Mapping[str, Mapping[str, Sequence[float]]],
+    end_timestamp: float,
+    client_index: int,
+    metadata: Mapping[str, Any],
+) -> list[sample.Sample]:
+  """Converts parsed per-interval progress rows into PKB time-series Samples."""
+  samples: list[sample.Sample] = []
+  for op_type, cols in sorted(ts_by_op.items()):
+    elapsed = list(cols.get('time', ()))
+    if not elapsed:
+      continue
+    max_elapsed = elapsed[-1]
+    timestamps = [round(end_timestamp - max_elapsed + t, 3) for t in elapsed]
+    if len(elapsed) >= 2:
+      diffs = sorted(
+          b - a for a, b in zip(elapsed, elapsed[1:]) if b > a
+      )
+      interval = round(diffs[len(diffs) // 2], 3) if diffs else 1.0
+    else:
+      interval = 1.0
+    ts_metadata = dict(metadata)
+    ts_metadata['role'] = f'client_{client_index}'
+    ts_metadata['op_type'] = op_type
+    for col_name, (suffix, unit) in _TIME_SERIES_COLUMNS.items():
+      values = list(cols.get(col_name, ()))
+      if len(values) != len(timestamps):
+        continue
+      samples.append(
+          sample.CreateTimeSeriesSample(
+              values=values,
+              timestamps=timestamps,
+              metric=f'client_{op_type}_{suffix}_time_series',
+              units=unit,
+              interval=interval,
+              additional_metadata=ts_metadata,
+          )
+      )
+  return samples
+
+
 def CollectResultFile(vm, results):
   """Collect result file on vm.
 
@@ -1131,6 +1298,68 @@ def CollectResultFile(vm, results):
     results[metric].append(value)
 
 
+def _CollectExtraClientMetrics(
+    client_vms,
+    end_timestamp: float,
+    metadata: Mapping[str, Any],
+) -> list[sample.Sample]:
+  """Reads pulled stress logs for per-op summaries and per-interval series."""
+  publish_op_type = CASSANDRA_STRESS_PUBLISH_OP_TYPE_METRICS.value
+  publish_ts = CASSANDRA_STRESS_PUBLISH_TIME_SERIES.value
+  if not publish_op_type and not publish_ts:
+    return []
+  op_type_results: dict[tuple[str, str], list[float]] = (
+      collections.defaultdict(list)
+  )
+  extra_samples: list[sample.Sample] = []
+  for idx, vm in enumerate(client_vms):
+    local_path = os.path.join(
+        vm_util.GetTempDir(), posixpath.basename(GetResultFilePath(vm))
+    )
+    if not os.path.exists(local_path):
+      logging.warning(
+          'Pulled cassandra-stress log not found at %s; skipping extra'
+          ' client metrics.',
+          local_path,
+      )
+      continue
+    with open(local_path, 'r', encoding='utf-8', errors='replace') as f:
+      content = f.read()
+    if publish_op_type:
+      for op_type, op_metrics in ParseOpTypeResp(content).items():
+        for metric_name, val in op_metrics.items():
+          op_type_results[(op_type, metric_name)].append(val)
+    if publish_ts:
+      ts_by_op = ParseTimeSeries(content)
+      extra_samples.extend(
+          _BuildTimeSeriesSamples(ts_by_op, end_timestamp, idx, metadata)
+      )
+  summary_samples: list[sample.Sample] = []
+  for (op_type, metric), values in sorted(op_type_results.items()):
+    if metric in MAXIMUM_METRICS:
+      value = max(values)
+    else:
+      value = math.fsum(values)
+      if metric.lower() not in _AGGREGATED_METRICS_LOWER:
+        value = value / len(values)
+    summary_samples.append(
+        sample.Sample(
+            f'{op_type} {metric}', value, _MetricUnit(metric), metadata
+        )
+    )
+  return summary_samples + extra_samples
+
+
+def _MetricUnit(metric: str) -> str:
+  if metric.startswith('latency'):
+    return 'ms'
+  if metric.endswith('rate'):
+    return 'operations per second'
+  if metric.lower() == 'total operation time':
+    return 'seconds'
+  return ''
+
+
 def CollectResults(client_vms, metadata):
   """Collect and parse test results.
 
@@ -1142,6 +1371,7 @@ def CollectResults(client_vms, metadata):
     A list of sample.Sample objects.
   """
   logging.info('Gathering results.')
+  end_timestamp = time.time()
   raw_results = collections.defaultdict(list)
   args = [((vm, raw_results), {}) for vm in client_vms]
   background_tasks.RunThreaded(CollectResultFile, args)
@@ -1153,14 +1383,10 @@ def CollectResults(client_vms, metadata):
       value = math.fsum(raw_results[metric])
       if metric not in AGGREGATED_METRICS:
         value = value / len(client_vms)
-    unit = ''
-    if metric.startswith('latency'):
-      unit = 'ms'
-    elif metric.endswith('rate'):
-      unit = 'operations per second'
-    elif metric == 'Total operation time':
-      unit = 'seconds'
-    results.append(sample.Sample(metric, value, unit, metadata))
+    results.append(sample.Sample(metric, value, _MetricUnit(metric), metadata))
+  results.extend(
+      _CollectExtraClientMetrics(client_vms, end_timestamp, metadata)
+  )
   return results
 
 
