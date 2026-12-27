@@ -17,7 +17,9 @@ PGAdapter allows the VM to communicate with a PostgreSQL-enabled Spanner
 database. See https://cloud.google.com/spanner/docs/pgadapter.
 """
 
+import logging
 import shlex
+import time
 
 from absl import flags
 from perfkitbenchmarker import errors
@@ -43,6 +45,8 @@ _READY_TIMEOUT_SEC = 60
 _PORT_FREE_TIMEOUT_SEC = 30
 _PROBE_TIMEOUT_SEC = 10
 _LOG_TAIL_LINES = 50
+_MAX_START_ATTEMPTS = 3
+_BIND_RETRY_DELAY_SEC = 2
 _PROBE_RETRYABLE_EXCEPTIONS = (
     errors.Resource.RetryableCreationError,
     errors.VirtualMachine.RemoteCommandError,
@@ -78,9 +82,34 @@ def Stop(
     retryable_exceptions=_PROBE_RETRYABLE_EXCEPTIONS,
 )
 def _WaitForPortFree(vm: virtual_machine.BaseVirtualMachine, port: int) -> None:
-  """Waits until nothing listens on `port`."""
+  """Waits until nothing listens on `port`.
+
+  Checks `fuser` first and falls back to `/proc/net/tcp{,6}` state `0A`
+  (`TCP_LISTEN`), since `fuser` can report the port free while a kernel
+  listening socket is still releasing during teardown of a large JVM.
+
+  Args:
+    vm: Remote VM to probe.
+    port: TCP port number expected to be free.
+
+  Raises:
+    errors.Resource.RetryableCreationError: If `port` is still bound or the
+      probe failed transiently (`exit 255`).
+    errors.Resource.CreationError: If `fuser` is missing (`exit 127`) or the
+      probe failed unexpectedly.
+  """
+  port_hex = f'{port:04X}'
+  probe_cmd = (
+      f'command -v fuser >/dev/null || exit 127; fuser {port}/tcp && exit 0; '
+      'for f in /proc/net/tcp /proc/net/tcp6; do '
+      '[ -r "$f" ] || continue; '
+      'awk \'toupper($4) == "0A" && toupper($2) ~ '
+      f'/:{port_hex}$/ {{found=1; exit 0}} END {{exit !found}}\' "$f" '
+      '&& exit 0; '
+      'done; exit 1'
+  )
   _, stderr, retcode = vm.RemoteCommandWithReturnCode(
-      f'command -v fuser >/dev/null || exit 127; fuser {port}/tcp',
+      probe_cmd,
       ignore_failure=True,
       timeout=_PROBE_TIMEOUT_SEC,
   )
@@ -140,6 +169,11 @@ def _WaitForReady(
   )
 
 
+def _IsBindAddressInUseError(log_tail: str) -> bool:
+  """Returns whether `log_tail` indicates a TCP port-bind collision."""
+  return 'BindException' in log_tail and 'Address already in use' in log_tail
+
+
 def Start(
     vm: virtual_machine.BaseVirtualMachine,
     database_name: str,
@@ -176,35 +210,51 @@ def Start(
         f'Invalid --pgadapter_jvm_args value: {e}'
     ) from e
 
-  Stop(vm, port=port)
-  try:
-    _WaitForPortFree(vm, port)
-  except vm_util.RetryError as e:
-    detail = str(e) or e.__cause__ or repr(e)
-    raise errors.Resource.CreationError(
-        f'Port {port} did not become free after stopping PGAdapter: {detail}'
-    ) from e
-
   start_cmd = (
       f'nohup {java_cmd} -jar pgadapter.jar -dir /tmp'
       f' -s {port} -d {shlex.quote(database_name)}'
       f' -e {shlex.quote(endpoint)} -r "{jdbc_props}"'
       f' > {LOG_FILE} 2>&1 < /dev/null & echo $!'
   )
-  stdout, _ = vm.RemoteCommand(start_cmd)
-  pid = stdout.strip() if stdout and stdout.strip().isdigit() else ''
-  try:
-    _WaitForReady(vm, database_name, username, port, pid=pid)
-  except (vm_util.RetryError, errors.Resource.CreationError) as e:
-    log_tail, _ = vm.RemoteCommand(
-        f'tail -n {_LOG_TAIL_LINES} {LOG_FILE}',
-        ignore_failure=True,
-    )
-    if pid:
-      vm.RemoteCommand(f'kill {shlex.quote(pid)}', ignore_failure=True)
+  for attempt in range(1, _MAX_START_ATTEMPTS + 1):
     Stop(vm, port=port)
-    detail = str(e) or e.__cause__ or repr(e)
-    raise errors.Resource.CreationError(
-        f'PGAdapter failed to become ready on port {port}:'
-        f' {detail}\n{LOG_FILE} (tail):\n{log_tail}'
-    ) from e
+    try:
+      _WaitForPortFree(vm, port)
+    except vm_util.RetryError as e:
+      detail = str(e) or e.__cause__ or repr(e)
+      raise errors.Resource.CreationError(
+          f'Port {port} did not become free after stopping PGAdapter: {detail}'
+      ) from e
+
+    stdout, _ = vm.RemoteCommand(start_cmd)
+    pid = stdout.strip() if stdout and stdout.strip().isdigit() else ''
+    try:
+      _WaitForReady(vm, database_name, username, port, pid=pid)
+      return
+    except (vm_util.RetryError, errors.Resource.CreationError) as e:
+      log_tail, _ = vm.RemoteCommand(
+          f'tail -n {_LOG_TAIL_LINES} {LOG_FILE}',
+          ignore_failure=True,
+      )
+      if pid:
+        vm.RemoteCommand(f'kill {shlex.quote(pid)}', ignore_failure=True)
+      if (
+          attempt < _MAX_START_ATTEMPTS
+          and isinstance(e, errors.Resource.CreationError)
+          and _IsBindAddressInUseError(log_tail)
+      ):
+        logging.warning(
+            'PGAdapter launch attempt %d/%d on port %d failed with'
+            ' BindException (Address already in use); retrying.',
+            attempt,
+            _MAX_START_ATTEMPTS,
+            port,
+        )
+        time.sleep(_BIND_RETRY_DELAY_SEC)
+        continue
+      Stop(vm, port=port)
+      detail = str(e) or e.__cause__ or repr(e)
+      raise errors.Resource.CreationError(
+          f'PGAdapter failed to become ready on port {port}:'
+          f' {detail}\n{LOG_FILE} (tail):\n{log_tail}'
+      ) from e
