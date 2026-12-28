@@ -722,6 +722,12 @@ class GcpSpannerInstance(relational_db.BaseRelationalDb):
     self._api_endpoint = json.loads(stdout) or _DEFAULT_ENDPOINT
     return self._api_endpoint
 
+  def GetNativeClientConnectionArgs(self) -> dict[str, str]:
+    """Returns YCSB `cloudspanner` host kwargs when an endpoint is set."""
+    if end_point := self.GetApiEndPoint():
+      return {'cloudspanner.host': end_point}
+    return {}
+
   def _WaitUntilInstanceReady(self) -> None:
     """Waits until the instance is ready."""
     # TODO(user): Refactor Spanner instance to use this method in Create

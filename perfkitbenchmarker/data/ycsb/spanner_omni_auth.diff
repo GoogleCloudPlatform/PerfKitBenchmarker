@@ -1,0 +1,50 @@
+diff --git a/cloudspanner/src/main/java/site/ycsb/db/cloudspanner/CloudSpannerClient.java b/cloudspanner/src/main/java/site/ycsb/db/cloudspanner/CloudSpannerClient.java
+index c057e07..29f951e 100644
+--- a/cloudspanner/src/main/java/site/ycsb/db/cloudspanner/CloudSpannerClient.java
++++ b/cloudspanner/src/main/java/site/ycsb/db/cloudspanner/CloudSpannerClient.java
+@@ -49,6 +49,10 @@ import site.ycsb.Status;
+ import site.ycsb.StringByteIterator;
+ import site.ycsb.workloads.CoreWorkload;
+ 
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Paths;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+ import java.util.HashMap;
+@@ -117,6 +121,14 @@ public class CloudSpannerClient extends DB {
+      * Connect to Experimental host instead of cloud spanner API.
+      */
+     static final String EXPERIMENTAL_HOST = "cloudspanner.experimentalhost";
++    /**
++     * Username for Spanner Omni password authentication.
++     */
++    static final String USERNAME = "cloudspanner.username";
++    /**
++     * Path to a file containing the password for Spanner Omni password authentication.
++     */
++    static final String PASSWORD_FILE = "cloudspanner.passwordfile";
+     /**
+      * Enable exporting Spanner client built-in metrics to a local Prometheus HTTP endpoint.
+      */
+@@ -210,6 +222,19 @@ public class CloudSpannerClient extends DB {
+     if (experimentalHost != null) {
+       optionsBuilder.setExperimentalHost(experimentalHost);
+     }
++    String username = properties.getProperty(CloudSpannerProperties.USERNAME);
++    if (username != null && !username.isEmpty()) {
++      String passwordFile = properties.getProperty(CloudSpannerProperties.PASSWORD_FILE);
++      if (passwordFile != null && !passwordFile.isEmpty()) {
++        try {
++          String password = new String(
++              Files.readAllBytes(Paths.get(passwordFile)), StandardCharsets.UTF_8).trim();
++          optionsBuilder.login(username, password.toCharArray());
++        } catch (IOException e) {
++          throw new RuntimeException("Failed to read cloudspanner.passwordfile: " + passwordFile, e);
++        }
++      }
++    }
+     boolean prometheusEnabled = Boolean.parseBoolean(
+         properties.getProperty(CloudSpannerProperties.PROMETHEUS_ENABLED, "false"));
+     if (prometheusEnabled) {

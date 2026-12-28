@@ -45,6 +45,7 @@ SQLSERVER_ENTERPRISE = 'sqlserver-ee'
 SQLSERVER_STANDARD = 'sqlserver-se'
 SPANNER_GOOGLESQL = 'spanner-googlesql'
 SPANNER_POSTGRES = 'spanner-postgres'
+SPANNER_OMNI_K8S_GOOGLESQL = 'spanner-omni-k8s-googlesql'
 SPANNER_OMNI_K8S_POSTGRES = 'spanner-omni-k8s-postgres'
 ALLOYDB = 'alloydb-postgresql'
 
@@ -63,6 +64,7 @@ ALL_ENGINES = [
     SQLSERVER_STANDARD,
     SPANNER_GOOGLESQL,
     SPANNER_POSTGRES,
+    SPANNER_OMNI_K8S_GOOGLESQL,
     SPANNER_OMNI_K8S_POSTGRES,
     FLEXIBLE_SERVER_MYSQL,
     FLEXIBLE_SERVER_POSTGRES,
@@ -674,7 +676,7 @@ def GetDbEngineType(db_engine: str) -> str:
     return POSTGRES
   elif db_engine in (SPANNER_POSTGRES, SPANNER_OMNI_K8S_POSTGRES):
     return SPANNER_POSTGRES
-  elif db_engine == SPANNER_GOOGLESQL:
+  elif db_engine in (SPANNER_GOOGLESQL, SPANNER_OMNI_K8S_GOOGLESQL):
     return SPANNER_GOOGLESQL
   elif db_engine == MARIADB:
     return MYSQL

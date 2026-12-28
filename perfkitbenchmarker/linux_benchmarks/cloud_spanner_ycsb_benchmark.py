@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run YCSB benchmark against Google Cloud Spanner.
+"""Run YCSB against Cloud Spanner or Spanner Omni on Kubernetes.
 
 By default, this benchmark provision 1 single-CPU VM and spawn 1 thread
 to test Spanner. Configure the number of VMs via --ycsb_client_vms.
@@ -28,9 +28,16 @@ from perfkitbenchmarker import background_tasks
 from perfkitbenchmarker import configs
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import sample
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker.linux_packages import ycsb
 from perfkitbenchmarker.providers.gcp import gcp_spanner
+from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db as gcp_omni
+
+_SpannerDb = (
+    gcp_spanner.GcpSpannerInstance
+    | gcp_omni.GcpSpannerOmniKubernetesRelationalDb
+)
 
 BENCHMARK_NAME = 'cloud_spanner_ycsb'
 
@@ -59,6 +66,41 @@ cloud_spanner_ycsb:
     gcloud_scopes: cloud-platform
 """
 
+# Omni owns the cluster and client VMs. Do not pass managed Spanner's
+# capacity or freeze/restore options to the Kubernetes database spec.
+_OMNI_CONFIG = """
+cloud_spanner_ycsb:
+  description: Run YCSB against Spanner Omni on Kubernetes.
+  relational_db:
+    cloud: GCP
+    engine: spanner-omni-k8s-googlesql
+    database_name: ycsb
+    container_cluster:
+      type: Kubernetes
+      vm_count: 3
+      vm_spec:
+        GCP:
+          machine_type: c4-standard-8
+          zone: us-central1-a,us-central1-b,us-central1-f
+          boot_disk_size: 100
+    vm_groups:
+      clients:
+        os_type: ubuntu2204  # Python 2
+        vm_count: 1
+        vm_spec:
+          GCP:
+            machine_type: n2-standard-8
+            zone: us-central1-a
+            boot_disk_size: 50
+  flags:
+    gcloud_scopes: cloud-platform
+    openjdk_version: 8
+    ycsb_commit: ae02b31fa7784b3892f121c06638aa0cd972fa06
+    ycsb_version: 0.18.0-SNAPSHOT
+    ycsb_binding: cloudspanner
+    ycsb_patch_file: ycsb/spanner_omni_auth.diff
+"""
+
 FLAGS = flags.FLAGS
 flags.DEFINE_integer(
     'cloud_spanner_ycsb_batchinserts',
@@ -85,17 +127,31 @@ flags.DEFINE_list(
 
 
 def GetConfig(user_config):
-  config = configs.LoadConfig(BENCHMARK_CONFIG, user_config, BENCHMARK_NAME)
+  """Returns the YCSB benchmark config for Cloud Spanner or Spanner Omni."""
+  engine = user_config.get('relational_db', {}).get('engine')
+  if FLAGS['db_engine'].present:
+    engine = FLAGS.db_engine
+  omni = engine == sql_engine_utils.SPANNER_OMNI_K8S_GOOGLESQL
+  config = configs.LoadConfig(
+      _OMNI_CONFIG if omni else BENCHMARK_CONFIG, user_config, BENCHMARK_NAME
+  )
+  group = 'clients' if omni else 'default'
   if FLAGS['ycsb_client_vms'].present:
-    config['relational_db']['vm_groups']['default'][
+    config['relational_db']['vm_groups'][group][
         'vm_count'
     ] = FLAGS.ycsb_client_vms
   return config
 
 
-def CheckPrerequisites(_):
+def CheckPrerequisites(config):
   """Validates correct flag usages before running this benchmark."""
-  if ycsb.CPU_OPTIMIZATION.value and (
+  if not ycsb.CPU_OPTIMIZATION.value:
+    return
+  if config.relational_db.engine == sql_engine_utils.SPANNER_OMNI_K8S_GOOGLESQL:
+    raise errors.Setup.InvalidFlagConfigurationError(
+        'Spanner Omni does not yet support --ycsb_cpu_optimization.'
+    )
+  if (
       ycsb.CPU_OPTIMIZATION_MEASUREMENT_MINS.value
       <= gcp_spanner.CPU_API_DELAY_MINUTES
   ):
@@ -120,20 +176,22 @@ def Prepare(benchmark_spec):
   # Install required packages and copy credential files
   background_tasks.RunThreaded(_Install, vms)
 
-  benchmark_spec.executor = ycsb.YCSBExecutor('cloudspanner')
-
-  spanner: gcp_spanner.GcpSpannerInstance = benchmark_spec.relational_db
-  spanner.CreateTables(_BuildSchema())
+  spanner: _SpannerDb = benchmark_spec.relational_db
+  benchmark_spec.executor = ycsb.YCSBExecutor(
+      'cloudspanner', environment=spanner.GetNativeClientEnv()
+  )
+  if not spanner.spanner_restored:
+    spanner.CreateTables(_BuildSchema())
 
 
 def _LoadDatabase(
     executor: ycsb.YCSBExecutor,
-    spanner: gcp_spanner.GcpSpannerInstance,
+    spanner: _SpannerDb,
     vms: list[virtual_machine.VirtualMachine],
     load_kwargs: dict[str, Any],
 ) -> list[sample.Sample]:
   """Loads the database with the specified infrastructure capacity."""
-  if spanner.restored or ycsb.SKIP_LOAD_STAGE.value:
+  if spanner.restored or spanner.spanner_restored or ycsb.SKIP_LOAD_STAGE.value:
     return []
   spanner.UpdateCapacityForLoad()
   results = list(executor.Load(vms, load_kwargs=load_kwargs))
@@ -152,7 +210,7 @@ def Run(benchmark_spec):
     A list of sample.Sample instances.
   """
   vms = benchmark_spec.vms
-  spanner: gcp_spanner.GcpSpannerInstance = benchmark_spec.relational_db
+  spanner: _SpannerDb = benchmark_spec.relational_db
   executor: ycsb.YCSBExecutor = benchmark_spec.executor
 
   run_kwargs = {
@@ -166,10 +224,8 @@ def Run(benchmark_spec):
       ),
       'cloudspanner.batchinserts': FLAGS.cloud_spanner_ycsb_batchinserts,
   }
-  # Uses overridden cloud spanner endpoint in gcloud configuration
-  end_point = spanner.GetApiEndPoint()
-  if end_point:
-    run_kwargs['cloudspanner.host'] = end_point
+  spanner.RefreshConnection()
+  run_kwargs.update(spanner.GetNativeClientConnectionArgs())
 
   load_kwargs = run_kwargs.copy()
   load_kwargs['core_workload_insertion_retry_limit'] = 100

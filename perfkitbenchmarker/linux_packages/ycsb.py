@@ -96,6 +96,12 @@ _YCSB_BINDING = flags.DEFINE_string(
     'Must be used with --ycsb_commit. If supplied, builds YCSB only with the'
     ' specified binding in order to speed up the build.',
 )
+_YCSB_PATCH_FILE = flags.DEFINE_string(
+    'ycsb_patch_file',
+    None,
+    'Must be used with --ycsb_commit. Optional PKB data file path to a git'
+    ' diff applied to the YCSB checkout before building.',
+)
 flags.DEFINE_enum(
     'ycsb_measurement_type',
     ycsb_stats.HISTOGRAM,
@@ -649,6 +655,11 @@ def CheckPrerequisites():
         'Only one of --ycsb_commit or --ycsb_tar_url should be set.'
     )
 
+  if _YCSB_PATCH_FILE.value and not _YCSB_COMMIT.value:
+    raise errors.Config.InvalidValue(
+        '--ycsb_patch_file requires --ycsb_commit.'
+    )
+
   if _ycsb_tar_url:
     ycsb_version = _GetVersionFromUrl(_ycsb_tar_url)
   elif _YCSB_TAR_URL.value:
@@ -763,8 +774,14 @@ def Install(vm):
         # Check to see if the origin remote already exists before adding. This
         # avoids a "remote already exists" error.
         f' remote.origin.url >&- || git remote add origin {GITHUB_URL}.git) &&'
-        f' git fetch origin && git checkout {_YCSB_COMMIT.value};'
+        f' git fetch origin && git checkout -f {_YCSB_COMMIT.value};'
     )
+    if _YCSB_PATCH_FILE.value:
+      patch_filename = os.path.basename(_YCSB_PATCH_FILE.value)
+      vm.PushDataFile(
+          _YCSB_PATCH_FILE.value, posixpath.join(YCSB_DIR, patch_filename)
+      )
+      vm.RemoteCommand(f'cd {YCSB_DIR} && git apply {patch_filename}')
     build_cmd = f'{linux_packages.INSTALL_DIR}/maven/bin/mvn clean package'
     if _YCSB_BINDING.value:
       build_cmd = (

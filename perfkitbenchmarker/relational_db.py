@@ -429,6 +429,14 @@ class BaseRelationalDb(resource.BaseResource):
     and restart local proxies like PGAdapter. Default is a no-op.
     """
 
+  def GetNativeClientEnv(self) -> dict[str, str]:
+    """Returns environment variables for native (non-proxy) DB clients."""
+    return {}
+
+  def GetNativeClientConnectionArgs(self) -> dict[str, str]:
+    """Returns connection kwargs for native (non-proxy) DB clients."""
+    return {}
+
   def _GetDbConnectionProperties(
       self,
   ) -> sql_engine_utils.DbConnectionProperties:

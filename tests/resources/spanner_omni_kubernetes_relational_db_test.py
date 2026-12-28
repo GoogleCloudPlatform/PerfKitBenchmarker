@@ -2891,6 +2891,64 @@ class ClientTest(SpannerOmniKubernetesRelationalDbTestBase):
         ],
     )
 
+  def testGoogleSqlEngineDisablesPgAdapterAndExposesNativeHooks(self):
+    cluster = self._NewCluster(engine='spanner-omni-k8s-googlesql')
+    cluster.pod_endpoints = [('spanner-a-rt-0', '10.0.0.1')]
+    cluster.load_balancer_ip = '10.1.2.3'
+    cluster._admin_password = 'secret-password'
+
+    self.assertEqual(cluster.engine_type, 'spanner-googlesql')
+    self.assertEqual(cluster.database_dialect, 'GOOGLE_STANDARD_SQL')
+    self.assertFalse(cluster.use_pgadapter)
+    self.assertEqual(cluster.instance_id, 'default')
+    self.assertEqual(cluster.database, cluster.database_name)
+    self.assertEqual(
+        cluster.GetApiEndPoint(), 'https://spanner.spanner-ns.svc:15000'
+    )
+    native_args = cluster.GetNativeClientConnectionArgs()
+    self.assertEqual(
+        native_args['cloudspanner.experimentalhost'],
+        'https://spanner.spanner-ns.svc:15000',
+    )
+    self.assertEqual(native_args['cloudspanner.project'], 'default')
+    self.assertEqual(native_args['cloudspanner.username'], 'admin')
+    self.assertIn('truststore.jks', native_args['jvm-args'])
+    native_env = cluster.GetNativeClientEnv()
+    self.assertEqual(
+        native_env['GOOGLE_SPANNER_EXPERIMENTAL_LOCATION_API'],
+        'true',
+    )
+    metadata = cluster.GetResourceMetadata()
+    self.assertEqual(metadata['engine'], 'spanner-omni-k8s-googlesql')
+    self.assertEqual(metadata['omni_database_dialect'], 'GOOGLE_STANDARD_SQL')
+    self.assertNotIn('omni_pgadapter_version', metadata)
+    self.assertNotIn('omni_pgadapter_jvm_args', metadata)
+
+    with mock.patch.object(cluster, 'WaitForPodsReady', autospec=True):
+      cluster.RefreshConnection()
+    self.mock_client_vm.Install.assert_called_once_with('openjdk')
+    remote_cmds = [
+        call.args[0]
+        for call in self.mock_client_vm.RemoteCommand.call_args_list
+    ]
+    self.assertTrue(any('keytool -importcert' in cmd for cmd in remote_cmds))
+    self.assertTrue(any('/etc/hosts' in cmd for cmd in remote_cmds))
+    self.mock_client_vm.PushFile.assert_called_once()
+
+  def testCreateTablesDelegatesToRunDDLQuery(self):
+    cluster = self._NewCluster(engine='spanner-omni-k8s-googlesql')
+    mock_ddl = self.enter_context(
+        mock.patch.object(cluster, 'RunDDLQuery', autospec=True)
+    )
+
+    cluster.CreateTables(
+        'CREATE TABLE usertable (id STRING(MAX)) PRIMARY KEY(id)'
+    )
+
+    mock_ddl.assert_called_once_with(
+        'CREATE TABLE usertable (id STRING(MAX)) PRIMARY KEY(id)'
+    )
+
 
 if __name__ == '__main__':
   pkb_common_test_case.absltest.main()

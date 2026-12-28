@@ -61,7 +61,10 @@ class GcpSpannerOmniKubernetesRelationalDbSpec(
   """
 
   CLOUD = provider_info.GCP
-  ENGINE = [sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES]
+  ENGINE = [
+      sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
+      sql_engine_utils.SPANNER_OMNI_K8S_GOOGLESQL,
+  ]
 
   def __init__(
       self,
@@ -136,7 +139,10 @@ class GcpSpannerOmniKubernetesRelationalDb(
   """Spanner Omni on GKE."""
 
   CLOUD = provider_info.GCP
-  ENGINE = sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES
+  ENGINE = [
+      sql_engine_utils.SPANNER_OMNI_K8S_POSTGRES,
+      sql_engine_utils.SPANNER_OMNI_K8S_GOOGLESQL,
+  ]
   HELM_PLATFORM = 'gke'
   STORAGE_CLASS = 'hyperdisk-balanced-rwo'
 
