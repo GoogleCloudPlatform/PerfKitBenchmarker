@@ -488,8 +488,8 @@ def CheckMetadata(metadata):
     if metadata['population_size'] > metadata['num_preload_keys']:
       raise errors.Benchmarks.PrepareException(
           'For %s modes, number of preloaded keys must be larger than or '
-          'equal to population size.',
-          PRELOAD_REQUIRED,
+          'equal to population size.'
+          % (PRELOAD_REQUIRED,)
       )
 
 
