@@ -20,6 +20,7 @@ from absl import flags
 from absl.testing import flagsaver
 from perfkitbenchmarker.linux_benchmarks import cloud_spanner_ycsb_benchmark
 from perfkitbenchmarker.linux_packages import ycsb
+from perfkitbenchmarker.providers.gcp import gcp_spanner_omni_kubernetes_relational_db as gcp_omni
 from tests import pkb_common_test_case
 
 FLAGS = flags.FLAGS
@@ -83,6 +84,79 @@ class CloudSpannerYcsbBenchmarkTest(pkb_common_test_case.PkbCommonTestCase):
 
     self.mock_set_nodes.assert_not_called()
     self.mock_load.assert_not_called()
+
+  @flagsaver.as_parsed(
+      db_engine='spanner-omni-k8s-googlesql', ycsb_client_vms='3'
+  )
+  def testOmniOwnsClusterAndClients(self):
+    config = cloud_spanner_ycsb_benchmark.GetConfig(
+        {'relational_db': {'container_cluster': {'vm_count': 1}}}
+    )
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromConfigDict(
+        config, 'cloud_spanner_ycsb'
+    )
+    spec.ConstructRelationalDb()
+    db = spec.relational_db
+    assert db is not None
+    self.assertEqual(str(db.deployment_type), 'kubernetes')
+    self.assertEqual(db.container_cluster.num_nodes, 1)
+    self.assertIsNone(spec.container_cluster)
+    self.assertEqual(spec.vms_to_boot['clients'].vm_count, 3)
+    self.assertEqual(
+        config['flags']['ycsb_patch_file'], 'ycsb/spanner_omni_auth.diff'
+    )
+
+  @flagsaver.as_parsed(ycsb_client_vms='2')
+  def testManagedSpannerKeepsDefaultClients(self):
+    config = cloud_spanner_ycsb_benchmark.GetConfig({})
+    db = config['relational_db']
+    self.assertEqual(db['engine'], 'spanner-googlesql')
+    self.assertEqual(db['vm_groups']['default']['vm_count'], 2)
+    self.assertNotIn('container_cluster', db)
+    self.assertNotIn('ycsb_patch_file', config['flags'])
+
+  def testOmniRestoredDatabaseUsesNativeClientWithoutLoading(self):
+    db = mock.create_autospec(
+        gcp_omni.GcpSpannerOmniKubernetesRelationalDb, instance=True
+    )
+    db.engine = 'spanner-omni-k8s-googlesql'
+    db.instance_id = 'default'
+    db.database = 'ycsb'
+    db.restored = False
+    db.spanner_restored = True
+    native_env = {'GOOGLE_SPANNER_EXPERIMENTAL_LOCATION_API': 'true'}
+    db.GetNativeClientEnv.return_value = native_env
+    native_args = {
+        'cloudspanner.experimentalhost': 'https://spanner.spanner-ns.svc:15000',
+        'cloudspanner.project': 'default',
+        'cloudspanner.username': 'admin',
+        'cloudspanner.passwordfile': '/tmp/omni_tls/admin_pw.txt',
+        'jvm-args': (
+            '"-Djavax.net.ssl.trustStore=/tmp/omni_tls/truststore.jks'
+            ' -Djavax.net.ssl.trustStorePassword=changeit"'
+        ),
+    }
+    db.GetNativeClientConnectionArgs.return_value = native_args
+    spec = mock.MagicMock(relational_db=db, vms=[])
+    cloud_spanner_ycsb_benchmark.Prepare(spec)
+    db.CreateTables.assert_not_called()
+    self.assertEqual(
+        spec.executor.environment['GOOGLE_SPANNER_EXPERIMENTAL_LOCATION_API'],
+        'true',
+    )
+    with (
+        mock.patch.object(spec.executor, 'Load', autospec=True) as load,
+        mock.patch.object(
+            spec.executor, 'Run', autospec=True, return_value=[]
+        ) as run,
+    ):
+      cloud_spanner_ycsb_benchmark.Run(spec)
+    load.assert_not_called()
+    db.RefreshConnection.assert_called_once_with()
+    args = run.call_args.kwargs['run_kwargs']
+    self.assertNotIn('cloudspanner.host', args)
+    for k, v in native_args.items():
+      self.assertEqual(args[k], v)
 
 
 if __name__ == '__main__':

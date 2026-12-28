@@ -18,12 +18,9 @@ client VM in the same VPC, both initialized by PKB.
 
 `SpannerOmniKubernetesRelationalDb` holds the cloud-agnostic logic: it deploys a
 multi-zone Spanner Omni cluster via Helm in secure TLS mode with password
-authentication and manages PostgreSQL-dialect databases through the Spanner
-Omni CLI running inside a Spanner pod. Clients connect through PGAdapter
-(`type=omni`) on the client VM. Provider subclasses (e.g.
-`providers/gcp/gcp_spanner_omni_kubernetes_relational_db.py`) supply the license
-key, storage
-class, and backup storage integration.
+authentication and manages databases through the Spanner Omni CLI. Clients
+connect natively for GoogleSQL or through PGAdapter for PostgreSQL. Provider
+subclasses supply the license key, storage class, and backup integration.
 """
 
 import abc
@@ -67,6 +64,8 @@ _PGADAPTER_VERSION: str = '0.56.4'
 _PGADAPTER_MAX_SESSIONS: int = 5000
 _PGADAPTER_NUM_CHANNELS: int = 50
 _DATABASE_DIALECT: str = 'POSTGRESQL'
+_GOOGLESQL_DIALECT: str = 'GOOGLE_STANDARD_SQL'
+_OMNI_INSTANCE_ID: str = 'default'
 # Spanner caps imported backup expiration at 397d after the snapshot timestamp;
 # 1d is sufficient for ephemeral benchmark clusters.
 _BACKUP_RETENTION_PERIOD: str = '1d'
@@ -376,7 +375,7 @@ class SpannerOmniKubernetesRelationalDb(
     container_cluster: The Kubernetes cluster hosting Spanner Omni.
     client_vm: Primary client VM (runs Spanner CLI and PGAdapter).
     client_vms_query_tools: Per-VM query tools.
-    database_name: The PostgreSQL-dialect database created or restored.
+    database_name: The database created or restored.
     omni_version: The resolved Spanner Omni release version tag.
     pod_endpoints: Sorted `(pod_name, pod_ip)` tuples of the Spanner pods; the
       first entry is a root server in the client VM's zone when possible.
@@ -403,6 +402,12 @@ class SpannerOmniKubernetesRelationalDb(
     ) = omni_spec
     self._client_vms_query_tools: list[SpannerOmniPostgresQueryTools] = []
     self.database_name = omni_spec.database_name
+    self.instance_id: str = _OMNI_INSTANCE_ID
+    self.database_dialect: str = (
+        _GOOGLESQL_DIALECT
+        if omni_spec.engine == sql_engine_utils.SPANNER_OMNI_K8S_GOOGLESQL
+        else _DATABASE_DIALECT
+    )
     self.omni_version: str | None = omni_spec.version
     self.pod_endpoints: list[tuple[str, str]] = []
     self.load_balancer_ip: str | None = None
@@ -630,6 +635,44 @@ class SpannerOmniKubernetesRelationalDb(
       )
     return self.pod_endpoints[0][0]
 
+  @property
+  def use_pgadapter(self) -> bool:
+    """Whether client VMs connect through PGAdapter."""
+    return self.database_dialect == _DATABASE_DIALECT
+
+  def GetNativeClientEnv(self) -> dict[str, str]:
+    """Returns env vars for native Spanner Java gRPC clients."""
+    return {
+        'GOOGLE_SPANNER_EXPERIMENTAL_LOCATION_API': 'true',
+        'SPANNER_DISABLE_GRPC_GCP_OTEL_METRICS': 'true',
+        'SPANNER_DISABLE_BUILTIN_METRICS': 'true',
+        'SPANNER_DISABLE_DIRECT_ACCESS_GRPC_BUILTIN_METRICS': 'true',
+    }
+
+  def GetNativeClientConnectionArgs(self) -> dict[str, str]:
+    """Returns YCSB `cloudspanner` kwargs for TLS and password auth."""
+    return {
+        'cloudspanner.experimentalhost': self.GetApiEndPoint(),
+        'cloudspanner.project': self.instance_id,
+        'cloudspanner.username': _ADMIN_USERNAME,
+        'cloudspanner.passwordfile': _CLIENT_ADMIN_PASSWORD_FILE,
+        'jvm-args': (
+            f'"-Djavax.net.ssl.trustStore={_CLIENT_TRUSTSTORE_PATH}'
+            ' -Djavax.net.ssl.trustStorePassword='
+            f'{_CLIENT_TRUSTSTORE_PASSWORD}"'
+        ),
+    }
+
+  def _GetGrpcEndpointHost(self) -> str:
+    """Returns the Service FQDN (with LoadBalancer) or primary pod FQDN."""
+    if self.load_balancer_ip:
+      return _SERVICE_FQDN
+    return f'{self.first_pod_name}.pod.{NAMESPACE}'
+
+  def GetApiEndPoint(self) -> str:
+    """Returns the HTTPS gRPC endpoint URL for native Spanner clients."""
+    return f'https://{self._GetGrpcEndpointHost()}:{_SPANNER_GRPC_PORT}'
+
   # ---------------------------------------------------------------------------
   # Provider hooks.
   # ---------------------------------------------------------------------------
@@ -788,7 +831,7 @@ class SpannerOmniKubernetesRelationalDb(
     return True
 
   def _PostCreate(self) -> None:
-    """Logs in, creates or restores the database, and sets up PGAdapter."""
+    """Logs in, creates or restores the database, and configures clients."""
     self.LoginSpannerCli()
     if self._ExternalStorageCliArgs():
       self._CreateExternalStorage()
@@ -798,9 +841,14 @@ class SpannerOmniKubernetesRelationalDb(
       self.CreateDatabase(self.database_name)
     if len(self.client_vms_query_tools) > 1:
       self._GetCaCertPem()
-    background_tasks.RunThreaded(
-        lambda qt: qt.InstallPackages(), self.client_vms_query_tools
-    )
+      if not self.use_pgadapter:
+        self._GetAdminPassword()
+    if self.use_pgadapter:
+      background_tasks.RunThreaded(
+          lambda qt: qt.InstallPackages(), self.client_vms_query_tools
+      )
+    else:
+      background_tasks.RunThreaded(self.PrepareNativeClient, self.client_vms)
 
   def Delete(self, freeze: bool = False) -> None:
     """Deletes Spanner Omni, skipping DB teardown if creation never succeeded."""
@@ -843,17 +891,18 @@ class SpannerOmniKubernetesRelationalDb(
     `_IsDeleting` can wait for them to be deleted and the underlying disks do
     not leak (leaked disks exhaust quota).
     """
-    for vm in self.client_vms:
-      if vm.deleted:
-        continue
-      try:
-        self.StopPgAdapter(vm)
-      except Exception:  # pylint: disable=broad-except
-        logging.warning(
-            'Failed to stop PGAdapter on %s during teardown; continuing.',
-            vm,
-            exc_info=True,
-        )
+    if self.use_pgadapter:
+      for vm in self.client_vms:
+        if vm.deleted:
+          continue
+        try:
+          self.StopPgAdapter(vm)
+        except Exception:  # pylint: disable=broad-except
+          logging.warning(
+              'Failed to stop PGAdapter on %s during teardown; continuing.',
+              vm,
+              exc_info=True,
+          )
     helm.RunHelmCommand(
         ['uninstall', RELEASE_NAME, '--namespace', NAMESPACE],
         raise_on_failure=False,
@@ -943,6 +992,7 @@ class SpannerOmniKubernetesRelationalDb(
         'engine': self.spec.engine,
         'deployment_type': str(self.deployment_type),
         'use_managed_db': self.is_managed_db,
+        'omni_database_dialect': self.database_dialect,
         'omni_zones': ','.join(self.zones),
         'omni_chart_uri': self.spec.chart_uri,
         'omni_replicas_per_zone': self.replicas_per_zone,
@@ -952,11 +1002,12 @@ class SpannerOmniKubernetesRelationalDb(
         'omni_storage_class': self.STORAGE_CLASS,
         'omni_data_disk_size': self.spec.data_disk_size,
         'omni_logs_disk_size': self.spec.logs_disk_size,
-        'omni_pgadapter_version': _PGADAPTER_VERSION,
         'omni_restored_from_backup': self.spanner_restored,
         'omni_run_analyze': self.spec.run_analyze,
         'omni_client_vm_count': len(self.client_vms_query_tools),
     })
+    if self.use_pgadapter:
+      metadata['omni_pgadapter_version'] = _PGADAPTER_VERSION
     optional_metadata = {
         'omni_cluster_machine_type': self.cluster_machine_type,
         'omni_client_machine_type': primary_client.machine_type,
@@ -964,7 +1015,9 @@ class SpannerOmniKubernetesRelationalDb(
         'omni_version': self.omni_version,
         'omni_chart_version': self.spec.chart_version,
         'omni_pgadapter_jvm_args': (
-            pgadapter.PGADAPTER_JVM_ARGS.value.strip() or None
+            (pgadapter.PGADAPTER_JVM_ARGS.value.strip() or None)
+            if self.use_pgadapter
+            else None
         ),
         'omni_backup_descriptor_id': self.spec.backup_descriptor_id,
         'omni_restore_duration_sec': self.restore_duration_sec,
@@ -1411,7 +1464,7 @@ class SpannerOmniKubernetesRelationalDb(
     ])
 
   def CreateDatabase(self, database_name: str) -> tuple[str, str]:
-    """Creates a PostgreSQL-dialect database; an existing one is a no-op.
+    """Creates a database; an existing one is a no-op.
 
     Args:
       database_name: Name of the database to create.
@@ -1435,7 +1488,7 @@ class SpannerOmniKubernetesRelationalDb(
           'databases',
           'create',
           database_name,
-          f'--database-dialect={_DATABASE_DIALECT}',
+          f'--database-dialect={self.database_dialect}',
       ])
       if retcode == 0 or _IsAlreadyExistsError(stderr):
         return stdout, stderr
@@ -1855,6 +1908,42 @@ class SpannerOmniKubernetesRelationalDb(
         self._GetCaCertPem(),
     )
 
+  def CreateTables(self, ddl: str) -> None:
+    """Applies a DDL statement to the cluster database (`cloud_spanner_ycsb`)."""
+    self.RunDDLQuery(ddl)
+
+  def _ImportCaCertTruststore(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Ensures the Omni CA cert is on `client_vm` and imports it into JKS."""
+    self._EnsureCaCertOnClient(client_vm)
+    client_vm.RemoteCommand(
+        f'rm -f {_CLIENT_TRUSTSTORE_PATH} && keytool -importcert -alias'
+        f' spanner-omni-ca -file {_CLIENT_CA_CERT_FILE} -keystore'
+        f' {_CLIENT_TRUSTSTORE_PATH} -storepass {_CLIENT_TRUSTSTORE_PASSWORD}'
+        ' -noprompt'
+    )
+
+  def PrepareNativeClient(
+      self, client_vm: virtual_machine.BaseVirtualMachine
+  ) -> None:
+    """Configures CA truststore, `/etc/hosts`, and password file on `client_vm`.
+
+    Used by native gRPC clients (such as YCSB `cloudspanner`) that connect
+    directly to Spanner Omni without PGAdapter.
+
+    Args:
+      client_vm: The client VM to configure.
+    """
+    state = self._GetClientVmState(client_vm)
+    if not state.tools_installed:
+      client_vm.Install('openjdk')
+      self._ImportCaCertTruststore(client_vm)
+      state.tools_installed = True
+    if not state.hosts_configured:
+      self.ConfigureClientPodHosts(client_vm)
+    self._PushAdminPasswordFile(client_vm)
+
   def InstallClientTools(
       self, client_vm: virtual_machine.BaseVirtualMachine
   ) -> None:
@@ -1870,13 +1959,7 @@ class SpannerOmniKubernetesRelationalDb(
       installed_packages = getattr(client_vm, '_installed_packages', None)
       if installed_packages is not None:
         installed_packages.add('pgadapter')
-    self._EnsureCaCertOnClient(client_vm)
-    client_vm.RemoteCommand(
-        f'rm -f {_CLIENT_TRUSTSTORE_PATH} && keytool -importcert -alias'
-        f' spanner-omni-ca -file {_CLIENT_CA_CERT_FILE} -keystore'
-        f' {_CLIENT_TRUSTSTORE_PATH} -storepass {_CLIENT_TRUSTSTORE_PASSWORD}'
-        ' -noprompt'
-    )
+    self._ImportCaCertTruststore(client_vm)
     state.tools_installed = True
 
   def ConfigureClientPodHosts(
@@ -1933,10 +2016,13 @@ class SpannerOmniKubernetesRelationalDb(
     state.password_pushed = True
 
   def RefreshConnection(self) -> None:
-    """Re-resolves pod endpoints and restarts PGAdapter on all client VMs."""
+    """Refreshes native or PGAdapter connections on all client VMs."""
     self.WaitForPodsReady()
     if len(self.client_vms) > 1:
       self._GetAdminPassword()
+    if not self.use_pgadapter:
+      background_tasks.RunThreaded(self.PrepareNativeClient, self.client_vms)
+      return
     background_tasks.RunThreaded(
         lambda vm: self.StartPgAdapter(vm, self.database_name),
         self.client_vms,
@@ -1959,10 +2045,7 @@ class SpannerOmniKubernetesRelationalDb(
       self.ConfigureClientPodHosts(client_vm)
     self._PushAdminPasswordFile(client_vm)
 
-    endpoint_host = f'{self.first_pod_name}.pod.{NAMESPACE}'
-    if self.load_balancer_ip:
-      endpoint_host = _SERVICE_FQDN
-    endpoint = f'{endpoint_host}:{_SPANNER_GRPC_PORT}'
+    endpoint = f'{self._GetGrpcEndpointHost()}:{_SPANNER_GRPC_PORT}'
     # Safe inside PGAdapter's double-quoted `-r` argument: bash does not
     # re-parse quotes from `$(cat ...)`, `GenerateRandomDbPassword()` emits only
     # ASCII alphanumerics and `-`, and `_PushAdminPasswordFile()` rejects `;`,
