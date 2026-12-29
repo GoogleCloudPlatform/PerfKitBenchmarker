@@ -939,7 +939,7 @@ class ElasticsearchPublisher(SamplePublisher):
   # pylint: disable-next=invalid-name
   def _deDotKeys(self, res):
     """Recursively replace dot with underscore in all keys in a dictionary."""
-    for key, value in res.items():
+    for key, value in list(res.items()):
       if isinstance(value, dict):
         self._deDotKeys(value)
       new_key = key.replace('.', '_')
