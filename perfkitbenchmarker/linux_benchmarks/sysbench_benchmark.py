@@ -167,6 +167,14 @@ _SCALEUP_CLIENTS_TEST_NUM_CLIENTS = flags.DEFINE_integer(
     ' the number of existing clients.',
 )
 
+_CREATE_SECONDARY_THREADS = flags.DEFINE_integer(
+    'sysbench_create_secondary_threads',
+    None,
+    'Number of concurrent threads used when creating secondary indexes on'
+    ' Spanner Postgres. Defaults to max(1, sysbench_tables // 2).',
+    lower_bound=1,
+)
+
 SPANNER_TPCC = 'spanner-tpcc'
 
 # Parameters are defined in oltp_common.lua file
@@ -459,6 +467,13 @@ def _GetSysbenchPrepareCommand(
   )
 
 
+def _GetCreateSecondaryThreads() -> int:
+  """Returns the thread count for Spanner secondary index creation."""
+  if _CREATE_SECONDARY_THREADS.value is not None:
+    return _CREATE_SECONDARY_THREADS.value
+  return max(1, FLAGS.sysbench_tables // 2)
+
+
 def _LoadDatabase(
     command: str, vm: virtual_machine.BaseVirtualMachine
 ) -> tuple[str, str]:
@@ -484,12 +499,13 @@ def _LoadDatabaseInParallel(
       FLAGS.sysbench_testname != SPANNER_TPCC
       and db.engine_type == sql_engine_utils.SPANNER_POSTGRES
   ):
-    client_vms[0].RobustRemoteCommand(
+    _LoadDatabase(
         f'cd ~/sysbench/ && nice -15 sysbench {FLAGS.sysbench_testname}'
         f' --tables={FLAGS.sysbench_tables} --table_size=0 '
         ' --threads=20 --auto-inc=off '
         '--create_secondary=false --db-driver=pgsql'
-        ' --pgsql-host=/tmp prepare'
+        ' --pgsql-host=/tmp prepare',
+        client_vms[0],
     )
   _UpdateSessions(db, _LOAD_THREADS.value)
   # Provision the Sysbench test based on the input flags (load data into DB)
@@ -516,14 +532,16 @@ def _LoadDatabaseInParallel(
       FLAGS.sysbench_testname != SPANNER_TPCC
       and db.engine_type == sql_engine_utils.SPANNER_POSTGRES
   ):
-    # This command update the secondary index
-    # Run all index update in parallel.
-    client_vms[0].RobustRemoteCommand(
+    # This command updates the secondary index.
+    # Run index updates in parallel (configurable via
+    # --sysbench_create_secondary_threads).
+    _LoadDatabase(
         f'cd ~/sysbench/ && nice -15 sysbench {FLAGS.sysbench_testname}'
         f' --tables={FLAGS.sysbench_tables} --table_size=0 '
-        f' --threads={FLAGS.sysbench_tables//2} --auto-inc=off'
+        f' --threads={_GetCreateSecondaryThreads()} --auto-inc=off'
         ' --create_tables=false --create_secondary=true --db-driver=pgsql'
-        ' --pgsql-host=/tmp prepare'
+        ' --pgsql-host=/tmp prepare',
+        client_vms[0],
     )
 
   db.UpdateCapacityForRun()

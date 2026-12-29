@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for sysbench."""
 
+from collections.abc import Sequence
 import os
 import textwrap
 import unittest
@@ -20,9 +21,12 @@ from unittest import mock
 from absl import flags
 from absl.testing import flagsaver
 from absl.testing import parameterized
+from perfkitbenchmarker import errors
+from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import sample
 from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import test_util
+from perfkitbenchmarker import virtual_machine
 from perfkitbenchmarker.linux_benchmarks import sysbench_benchmark
 from tests import pkb_common_test_case
 
@@ -585,6 +589,95 @@ class SysbenchRunTestCase(pkb_common_test_case.PkbCommonTestCase):
       sysbench_benchmark.Run(benchmark_spec)
 
     mock_db.RefreshConnection.assert_called_once_with()
+
+
+class SpannerPrepareTestCase(
+    pkb_common_test_case.PkbCommonTestCase, parameterized.TestCase
+):
+
+  def setUp(self):
+    super().setUp()
+    self.mock_db = mock.create_autospec(
+        relational_db.BaseRelationalDb, instance=True
+    )
+    self.mock_db.engine_type = sql_engine_utils.SPANNER_POSTGRES
+    self.mock_vm = mock.create_autospec(
+        virtual_machine.BaseVirtualMachine, instance=True
+    )
+    self.enter_context(
+        mock.patch.object(sysbench_benchmark, '_UpdateSessions', autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            sysbench_benchmark,
+            '_GetCommonSysbenchOptions',
+            autospec=True,
+            return_value=['--db-driver=pgsql', '--pgsql-host=/tmp'],
+        )
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='single_table_clamps_to_one',
+          tables=1,
+          override=None,
+          expected_threads=1,
+      ),
+      dict(
+          testcase_name='default_halves_tables',
+          tables=160,
+          override=None,
+          expected_threads=80,
+      ),
+      dict(
+          testcase_name='explicit_flag_overrides_default',
+          tables=160,
+          override=16,
+          expected_threads=16,
+      ),
+  )
+  def testCreateSecondaryThreadCount(
+      self, tables: int, override: int | None, expected_threads: int
+  ):
+    self.mock_vm.RobustRemoteCommand.return_value = ('', '')
+    with flagsaver.flagsaver(
+        sysbench_testname='oltp_read_write',
+        sysbench_tables=tables,
+        sysbench_create_secondary_threads=override,
+    ):
+      sysbench_benchmark._LoadDatabaseInParallel(self.mock_db, [self.mock_vm])
+
+    calls = [
+        call.args[0] for call in self.mock_vm.RobustRemoteCommand.call_args_list
+    ]
+    self.assertLen(calls, 3)
+    self.assertIn('--create_secondary=true', calls[2])
+    self.assertIn(f'--threads={expected_threads}', calls[2])
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='table_create_stdout_fatal',
+          responses=[('FATAL: create table failed', ''), ('', ''), ('', '')],
+      ),
+      dict(
+          testcase_name='create_secondary_stderr_fatal',
+          responses=[
+              ('', ''),
+              ('', ''),
+              ('', 'FATAL: PQexec() failed: Abrupt GOAWAY ping_timeout'),
+          ],
+      ),
+  )
+  @flagsaver.flagsaver(sysbench_testname='oltp_read_write', sysbench_tables=160)
+  def testSpannerPrepareRaisesOnFatalOutput(
+      self, responses: Sequence[tuple[str, str]]
+  ):
+    self.mock_vm.RobustRemoteCommand.side_effect = responses
+
+    with self.assertRaisesRegex(
+        errors.Benchmarks.RunError, 'Error while running prepare command'
+    ):
+      sysbench_benchmark._LoadDatabaseInParallel(self.mock_db, [self.mock_vm])
 
 
 if __name__ == '__main__':
