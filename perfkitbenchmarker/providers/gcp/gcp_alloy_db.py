@@ -11,11 +11,14 @@ from typing import Any, Dict, List, Tuple
 
 from absl import flags
 from perfkitbenchmarker import errors
+from perfkitbenchmarker import provider_info
 from perfkitbenchmarker import regex_util
 from perfkitbenchmarker import relational_db
 from perfkitbenchmarker import relational_db_spec
 from perfkitbenchmarker import sample
+from perfkitbenchmarker import sql_engine_utils
 from perfkitbenchmarker import vm_util
+from perfkitbenchmarker.configs import option_decoders
 from perfkitbenchmarker.providers.gcp import util
 import requests
 
@@ -75,6 +78,15 @@ _EXPRESS_CONFIGURATION = flags.DEFINE_bool(
     'Set to true to enable AlloyDB Express configuration.',
 )
 
+_BACKUP_ID = flags.DEFINE_string(
+    'alloydb_backup_id',
+    None,
+    'AlloyDB backup ID or full resource name '
+    '(projects/<project>/locations/<region>/backups/<backup_id>) to restore '
+    'the cluster from. If set, the cluster is restored from this backup '
+    'instead of created empty.',
+)
+
 ALLOYDB_DATABASE_VERSION_MAPPING = {
     '14': 'POSTGRES_14',
     '15': 'POSTGRES_15',
@@ -85,8 +97,40 @@ ALLOYDB_DATABASE_VERSION_MAPPING = {
 
 DEFAULT_ENGINE_VERSION = '18'
 CREATION_TIMEOUT = 30 * 60
+RESTORE_TIMEOUT = 2 * 60 * 60
 IS_READY_TIMEOUT = 10 * 60
 UPDATE_TIMEOUT = 60 * 60
+_USER_UPDATE_HTTP_TIMEOUT = 60
+
+
+class GcpAlloyDbSpec(relational_db_spec.RelationalDbSpec):
+  """Configurable options of an AlloyDB service."""
+
+  CLOUD = provider_info.GCP
+  ENGINE = [sql_engine_utils.ALLOYDB]
+
+  alloydb_backup_id: str | None
+
+  @classmethod
+  def _GetOptionDecoderConstructions(cls) -> dict[str, Any]:
+    """Gets decoder classes and constructor args for each configurable option."""
+    result = super()._GetOptionDecoderConstructions()
+    result.update({
+        'alloydb_backup_id': (
+            option_decoders.StringDecoder,
+            {'default': None, 'none_ok': True},
+        ),
+    })
+    return result
+
+  @classmethod
+  def _ApplyFlags(
+      cls, config_values: dict[str, Any], flag_values: flags.FlagValues
+  ) -> None:
+    """Modifies config options based on runtime flag values."""
+    super()._ApplyFlags(config_values, flag_values)
+    if flag_values[_BACKUP_ID.name].present:
+      config_values['alloydb_backup_id'] = flag_values[_BACKUP_ID.name].value
 
 
 class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
@@ -100,7 +144,7 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
   ENGINE = 'alloydb-postgresql'
   REQUIRED_ATTRS = ['CLOUD', 'DEPLOYMENT_TYPE', 'ENGINE']
 
-  def __init__(self, db_spec: relational_db_spec.RelationalDbSpec):
+  def __init__(self, db_spec: GcpAlloyDbSpec):
     super().__init__(db_spec)
     self.cluster_id = self.instance_id + '-cluster'
     self.zone = self.spec.db_spec.zone
@@ -112,6 +156,16 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     self.enable_columnar_engine_recommendation = (
         _ENABLE_COLUMNAR_RECOMMENDATION.value
     )
+    self.enable_index_caching = _ENABLE_INDEX_CACHING.value
+    if db_spec.alloydb_backup_id is not None:
+      backup_id = db_spec.alloydb_backup_id.strip()
+      if not backup_id:
+        raise errors.Config.InvalidValue(
+            'alloydb_backup_id must not be empty or whitespace-only.'
+        )
+      self.backup_id: str | None = backup_id
+    else:
+      self.backup_id = None
     self.express_configuration = _EXPRESS_CONFIGURATION.value
     if self.express_configuration:
       if FLAGS['db_machine_type'].present:
@@ -127,6 +181,11 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
       if _READ_POOL_NODE_COUNT.value:
         raise errors.Config.InvalidValue(
             'Read pool instances are not supported when using AlloyDB express '
+            'configuration.'
+        )
+      if self.backup_id:
+        raise errors.Config.InvalidValue(
+            'Restoring from backup is not supported when using AlloyDB express '
             'configuration.'
         )
       self.spec.db_spec.machine_type = 'alloydb_express'
@@ -225,6 +284,8 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     })
     if self.express_configuration:
       metadata['alloydb_express_configuration'] = True
+    if self.backup_id:
+      metadata['alloydb_backup_id'] = self.backup_id
     return metadata
 
   def _CreateDependencies(self):
@@ -237,11 +298,11 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
   def _Create(self) -> None:
     """See base class."""
 
-    # Create a database cluster
-    database_version_string = self._GetEngineVersionString(
-        self.spec.engine_version
-    )
+    # Create or restore a database cluster
     if self.express_configuration:
+      database_version_string = self._GetEngineVersionString(
+          self.spec.engine_version
+      )
       cmd_string = [
           'clusters',
           'create',
@@ -265,24 +326,38 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
       ]
       self._IssueAlloyDbCreateCommand(cmd_string)
     else:
-      cmd_string = [
-          'clusters',
-          'create',
-          self.cluster_id,
-          f'--password={self.spec.database_password}',
-          f'--network={self.client_vm.network.network_resource.name}',
-          '--allocated-ip-range-name=google-service-range',
-          f'--database-version={database_version_string}',
-      ]
-
-      # Continuous backup is not enabled by default when using gcloud
-      if self.spec.backup_enabled:
-        cmd_string.append('--enable-continuous-backup')
-        cmd_string.append('--continuous-backup-recovery-window-days=1')
+      if self.backup_id:
+        cmd_string = [
+            'clusters',
+            'restore',
+            self.cluster_id,
+            f'--backup={self.backup_id}',
+            f'--network={self.client_vm.network.network_resource.name}',
+            '--allocated-ip-range-name=google-service-range',
+        ]
+        self._IssueAlloyDbCreateCommand(cmd_string, timeout=RESTORE_TIMEOUT)
       else:
-        cmd_string.append('--no-enable-continuous-backup')
+        database_version_string = self._GetEngineVersionString(
+            self.spec.engine_version
+        )
+        cmd_string = [
+            'clusters',
+            'create',
+            self.cluster_id,
+            f'--password={self.spec.database_password}',
+            f'--network={self.client_vm.network.network_resource.name}',
+            '--allocated-ip-range-name=google-service-range',
+            f'--database-version={database_version_string}',
+        ]
 
-      self._IssueAlloyDbCreateCommand(cmd_string)
+        # Continuous backup is not enabled by default when using gcloud
+        if self.spec.backup_enabled:
+          cmd_string.append('--enable-continuous-backup')
+          cmd_string.append('--continuous-backup-recovery-window-days=1')
+        else:
+          cmd_string.append('--no-enable-continuous-backup')
+
+        self._IssueAlloyDbCreateCommand(cmd_string)
 
       if self.spec.db_spec.machine_type is not None:
         machine_shape_param = f'--machine-type={self.spec.db_spec.machine_type}'
@@ -350,17 +425,51 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
       self.replica_endpoint = json_output['ipAddress']
 
   def _PostCreate(self) -> None:
-    """Creates the PKB user and sets the password."""
+    """Sets user password (for restores), applies flags, and updates labels."""
     super()._PostCreate()
+    if self.backup_id:
+      self._SetUserPassword()
     updated = self.UpdateAlloyDBFlags(
         columnar_engine_size=_COLUMNAR_ENGINE_SIZE.value,
         enable_columnar_recommendation=_ENABLE_COLUMNAR_RECOMMENDATION.value,
         enable_auto_columnarization=_ENABLE_AUTO_COLUMNARIZATION.value,
-        enable_index_caching=_ENABLE_INDEX_CACHING.value,
+        enable_index_caching=self.enable_index_caching,
     )
     if updated:
       self.RestartInstance()
     self._UpdateLabels(util.GetDefaultTags())
+
+  @vm_util.Retry(
+      timeout=UPDATE_TIMEOUT,
+      retryable_exceptions=(
+          requests.RequestException,
+          errors.Resource.RetryableCreationError,
+      ),
+  )
+  def _SetUserPassword(self) -> None:
+    """Updates the cluster database user password via the AlloyDB v1 API."""
+    header = {'Authorization': f'Bearer {util.GetAccessToken()}'}
+    url = (
+        'https://alloydb.googleapis.com/v1/'
+        f'projects/{self.project}/locations/{self.region}'
+        f'/clusters/{self.cluster_id}/users/{self.spec.database_username}'
+    )
+    response = requests.patch(
+        url,
+        headers=header,
+        params={'updateMask': 'password'},
+        json={'password': self.spec.database_password},
+        timeout=_USER_UPDATE_HTTP_TIMEOUT,
+    )
+    if response.status_code == 200:
+      return
+    message = (
+        'Unable to update AlloyDB user password: '
+        f'status code {response.status_code}'
+    )
+    if response.status_code == 429 or response.status_code >= 500:
+      raise errors.Resource.RetryableCreationError(message)
+    raise errors.Resource.UpdateError(message)
 
   def _DescribeCluster(self) -> Dict[str, Any]:
     cmd = util.GcloudCommand(
@@ -540,19 +649,20 @@ class GCPAlloyRelationalDb(relational_db.BaseRelationalDb):
     return cmd
 
   def _IssueAlloyDbCreateCommand(
-      self, cmd_string: List[str]
+      self, cmd_string: List[str], timeout: int = CREATION_TIMEOUT
   ) -> Tuple[str, str, int]:
     """Issues an AlloyDB command, handling errors and retries.
 
     Args:
        cmd_string: The command string to issue.
+       timeout: Timeout in seconds for issuing the command.
 
     Returns:
        A tuple of stdout, stderr, and retcode.
     """
     cmd = self._GetAlloyDbCommand(cmd_string)
     stdout, stderr, retcode = cmd.Issue(
-        timeout=CREATION_TIMEOUT, raise_on_failure=False
+        timeout=timeout, raise_on_failure=False
     )
 
     if retcode:

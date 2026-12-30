@@ -326,6 +326,7 @@ class RelationalDbFlagsTestCase(pkb_common_test_case.PkbCommonTestCase):
   @parameterized.named_parameters([
       ('SpannerGoogleSql', 'GCP', 'spanner-googlesql', 'SpannerSpec'),
       ('SpannerPostgres', 'GCP', 'spanner-postgres', 'SpannerSpec'),
+      ('AlloyDbPostgres', 'GCP', 'alloydb-postgresql', 'GcpAlloyDbSpec'),
       ('AuroraDsql', 'AWS', 'aurora-dsql-postgres', 'AwsAuroraDsqlSpec'),
       ('AwsRdsMysql', 'AWS', 'mysql', 'AwsRelationalDbSpec'),
       ('CloudSqlPostgres', 'GCP', 'postgres', 'RelationalDbSpec'),

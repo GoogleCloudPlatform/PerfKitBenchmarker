@@ -8,9 +8,12 @@ from absl.testing import flagsaver
 from google.cloud import monitoring_v3
 from google.cloud.monitoring_v3 import types
 from perfkitbenchmarker import errors
+from perfkitbenchmarker import relational_db
+from perfkitbenchmarker import vm_util
 from perfkitbenchmarker.providers.gcp import gcp_alloy_db
 from perfkitbenchmarker.providers.gcp import util
 from tests import pkb_common_test_case
+import requests
 
 FLAGS = flags.FLAGS
 
@@ -470,6 +473,249 @@ class GcpAlloyDbTest(pkb_common_test_case.PkbCommonTestCase):
           'Read pool instances are not supported',
       ):
         self._CreateExpressDb()
+
+  def testExpressInvalidWithBackupId(self):
+    with flagsaver.as_parsed(
+        alloydb_express_configuration='true', alloydb_backup_id='my-backup'
+    ):
+      with self.assertRaisesRegex(
+          errors.Config.InvalidValue,
+          'Restoring from backup is not supported',
+      ):
+        self._CreateExpressDb()
+
+  def _CreateDbWithBackup(self, yaml_backup_id: str | None = None):
+    backup_line = (
+        f'    alloydb_backup_id: {yaml_backup_id!r}\n'
+        if yaml_backup_id is not None
+        else ''
+    )
+    test_spec = (
+        'sysbench:\n'
+        '  relational_db:\n'
+        '    engine: alloydb-postgresql\n'
+        "    engine_version: '17'\n"
+        f'{backup_line}'
+        '    db_spec:\n'
+        '      GCP:\n'
+        '        machine_type: c4a-highmem-64-lssd\n'
+        '        zone: us-east4-a\n'
+        '    db_disk_spec:\n'
+        '      GCP:\n'
+        '        disk_size: 50\n'
+        '  vm_groups:\n'
+        '    default:\n'
+        '      vm_spec:\n'
+        '        GCP:\n'
+        '          machine_type: n1-standard-4\n'
+        '          zone: us-east4-a\n'
+    )
+    spec = pkb_common_test_case.CreateBenchmarkSpecFromYaml(
+        yaml_string=test_spec, benchmark_name='sysbench'
+    )
+    spec.ConstructRelationalDb()
+    db = spec.relational_db
+    db.client_vm = mock.Mock()  # pyrefly: ignore[missing-attribute]
+    db.client_vm.network.network_resource.name = 'network_name'  # pyrefly: ignore[missing-attribute]
+    return db
+
+  def testCreateFromBackupSpecSuccess(self):
+    backup_name = 'projects/test-project/locations/us-east4/backups/test-backup'
+    db = self._CreateDbWithBackup(yaml_backup_id=backup_name)
+    self.assertIsInstance(db.spec, gcp_alloy_db.GcpAlloyDbSpec)  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(db.backup_id, backup_name)  # pyrefly: ignore[missing-attribute]
+
+    self.mock_cmd.Issue.side_effect = [
+        ('', '', 0),  # clusters restore
+        ('', '', 0),  # instances create
+        ('{"ipAddress": "10.0.0.2"}', '', 0),  # instances describe
+    ]
+
+    db._Create()  # pyrefly: ignore[missing-attribute]
+
+    self.assertEqual(self.mock_get_cmd.call_count, 3)
+    restore_cmd = self.mock_get_cmd.call_args_list[0][0][0]
+    instance_cmd = self.mock_get_cmd.call_args_list[1][0][0]
+
+    self.assertEqual(
+        restore_cmd,
+        [
+            'clusters',
+            'restore',
+            db.cluster_id,  # pyrefly: ignore[missing-attribute]
+            f'--backup={backup_name}',
+            '--network=network_name',
+            '--allocated-ip-range-name=google-service-range',
+        ],
+    )
+    self.assertEqual(
+        self.mock_cmd.Issue.call_args_list[0].kwargs['timeout'],
+        gcp_alloy_db.RESTORE_TIMEOUT,
+    )
+    self.assertFalse(
+        self.mock_cmd.Issue.call_args_list[0].kwargs['raise_on_failure']
+    )
+    self.assertIn('instances', instance_cmd)
+    self.assertIn('create', instance_cmd)
+    self.assertIn('--machine-type=c4a-highmem-64-lssd', instance_cmd)
+    self.assertIn('--instance-type=PRIMARY', instance_cmd)
+    self.assertEqual(db.endpoint, '10.0.0.2')  # pyrefly: ignore[missing-attribute]
+
+  def testCreateFromBackupFlagOverridesSpec(self):
+    with flagsaver.as_parsed(alloydb_backup_id='  flag-backup-id  '):
+      db = self._CreateDbWithBackup(yaml_backup_id='spec-backup-id')
+      self.assertEqual(db.backup_id, 'flag-backup-id')  # pyrefly: ignore[missing-attribute]
+
+  def testInvalidEmptyOrWhitespaceBackupId(self):
+    for bad_value in ('', '   '):
+      with self.subTest(source='yaml', value=bad_value):
+        with self.assertRaisesRegex(
+            errors.Config.InvalidValue, 'must not be empty or whitespace-only'
+        ):
+          self._CreateDbWithBackup(yaml_backup_id=bad_value)
+      with self.subTest(source='flag', value=bad_value):
+        with flagsaver.as_parsed(alloydb_backup_id=bad_value):
+          with self.assertRaisesRegex(
+              errors.Config.InvalidValue,
+              'must not be empty or whitespace-only',
+          ):
+            self._CreateDbWithBackup()
+
+  def testPostCreateRestoredClusterSetsPasswordBeforeFlags(self):
+    with flagsaver.flagsaver(
+        alloydb_columnar_engine=True,
+        alloydb_columnar_engine_size_mb=184320,
+        alloydb_enable_index_caching=True,
+    ):
+      db = self._CreateDbWithBackup(yaml_backup_id='test-backup')
+      db.project = 'test-project'  # pyrefly: ignore[missing-attribute]
+      call_order = []
+
+      def _RecordPatch(*args, **kwargs):
+        del args, kwargs
+        call_order.append('set_password')
+        return mock.Mock(status_code=200)
+
+      def _RecordIssue(*args, **kwargs):
+        del args, kwargs
+        call_order.append(self.mock_get_cmd.call_args[0][0][:2])
+        return ('', '', 0)
+
+      self.mock_cmd.Issue.side_effect = _RecordIssue
+      with (
+          mock.patch.object(relational_db.BaseRelationalDb, '_PostCreate'),
+          mock.patch.object(util, 'GetAccessToken', return_value='test-token'),
+          mock.patch.object(
+              requests, 'patch', side_effect=_RecordPatch
+          ) as mock_patch,
+          mock.patch.object(db, '_UpdateLabels') as mock_update_labels,
+      ):
+        db._PostCreate()  # pyrefly: ignore[missing-attribute]
+
+      mock_patch.assert_called_once_with(
+          'https://alloydb.googleapis.com/v1/'
+          f'projects/test-project/locations/us-east4/clusters/{db.cluster_id}'  # pyrefly: ignore[missing-attribute]
+          '/users/postgres',
+          headers={'Authorization': 'Bearer test-token'},
+          params={'updateMask': 'password'},
+          json={'password': db.spec.database_password},  # pyrefly: ignore[missing-attribute]
+          timeout=gcp_alloy_db._USER_UPDATE_HTTP_TIMEOUT,
+      )
+      self.assertEqual(
+          call_order,
+          ['set_password', ['instances', 'update'], ['instances', 'restart']],
+      )
+      update_flags_cmd = self.mock_get_cmd.call_args_list[0][0][0]
+      db_flags_arg = next(
+          arg for arg in update_flags_cmd if arg.startswith('--database-flags=')
+      )
+      self.assertIn(
+          'google_columnar_engine.enable_index_caching=on', db_flags_arg
+      )
+      mock_update_labels.assert_called_once()
+
+  def testSetUserPasswordRetriesOnTransientErrors(self):
+    db = self._CreateDbWithBackup(yaml_backup_id='test-backup')
+    db.project = 'test-project'  # pyrefly: ignore[missing-attribute]
+    with (
+        mock.patch.object(util, 'GetAccessToken', return_value='test-token'),
+        mock.patch.object(
+            requests,
+            'patch',
+            side_effect=[
+                requests.ConnectionError('transient network error'),
+                mock.Mock(status_code=429),
+                mock.Mock(status_code=500),
+                mock.Mock(status_code=503),
+                mock.Mock(status_code=200),
+            ],
+        ) as mock_patch,
+        mock.patch.object(vm_util.time, 'sleep') as mock_sleep,
+    ):
+      db._SetUserPassword()  # pyrefly: ignore[missing-attribute]
+
+    self.assertEqual(mock_patch.call_count, 5)
+    self.assertEqual(mock_sleep.call_count, 4)
+
+  def testSetUserPasswordFailsFastOnPermanentHttpErrors(self):
+    db = self._CreateDbWithBackup(yaml_backup_id='test-backup')
+    db.project = 'test-project'  # pyrefly: ignore[missing-attribute]
+    for status_code in (400, 403, 404):
+      with self.subTest(status_code=status_code):
+        with (
+            mock.patch.object(
+                util, 'GetAccessToken', return_value='test-token'
+            ),
+            mock.patch.object(
+                requests,
+                'patch',
+                return_value=mock.Mock(status_code=status_code),
+            ) as mock_patch,
+            mock.patch.object(vm_util.time, 'sleep') as mock_sleep,
+        ):
+          with self.assertRaisesRegex(
+              errors.Resource.UpdateError, f'status code {status_code}'
+          ):
+            db._SetUserPassword()  # pyrefly: ignore[missing-attribute]
+
+        self.assertEqual(mock_patch.call_count, 1)
+        mock_sleep.assert_not_called()
+
+  def testSetUserPasswordFailsFastOnNonRetryableError(self):
+    db = self._CreateDbWithBackup(yaml_backup_id='test-backup')
+    db.project = 'test-project'  # pyrefly: ignore[missing-attribute]
+    with (
+        mock.patch.object(util, 'GetAccessToken', return_value='test-token'),
+        mock.patch.object(
+            requests, 'patch', side_effect=ValueError('unexpected bug')
+        ) as mock_patch,
+        mock.patch.object(vm_util.time, 'sleep') as mock_sleep,
+    ):
+      with self.assertRaisesRegex(ValueError, 'unexpected bug'):
+        db._SetUserPassword()  # pyrefly: ignore[missing-attribute]
+
+    self.assertEqual(mock_patch.call_count, 1)
+    mock_sleep.assert_not_called()
+
+  def testPostCreateFreshClusterSkipsSetPassword(self):
+    with (
+        mock.patch.object(relational_db.BaseRelationalDb, '_PostCreate'),
+        mock.patch.object(requests, 'patch') as mock_patch,
+        mock.patch.object(self.db, '_UpdateLabels') as mock_update_labels,
+    ):
+      self.db._PostCreate()  # pyrefly: ignore[missing-attribute]
+
+    mock_patch.assert_not_called()
+    self.mock_get_cmd.assert_not_called()
+    mock_update_labels.assert_called_once()
+
+  def testBackupIdResourceMetadata(self):
+    fresh_metadata = self.db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
+    self.assertNotIn('alloydb_backup_id', fresh_metadata)
+
+    restored_db = self._CreateDbWithBackup(yaml_backup_id='test-backup')
+    restored_metadata = restored_db.GetResourceMetadata()  # pyrefly: ignore[missing-attribute]
+    self.assertEqual(restored_metadata['alloydb_backup_id'], 'test-backup')
 
 
 if __name__ == '__main__':
