@@ -60,7 +60,7 @@ def CheckPrerequisites(benchmark_config):
   """Perform flag checks."""
   del benchmark_config  # unused
   if not utils.AgainstDevice():
-    errors.Setup.InvalidFlagConfigurationError(
+    raise errors.Setup.InvalidFlagConfigurationError(
         'fio_write_saturation_benchmark only supported against device right'
         ' now.'
     )

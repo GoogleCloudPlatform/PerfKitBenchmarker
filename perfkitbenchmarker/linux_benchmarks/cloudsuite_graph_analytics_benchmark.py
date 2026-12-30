@@ -132,7 +132,7 @@ def Run(benchmark_spec):
 
   matches = re.findall(r'Running time = (\d+)', stdout)
   if len(matches) != 1:
-    errors.Benchmarks.RunError('Expected to find benchmark execution time')
+    raise errors.Benchmarks.RunError('Expected to find benchmark execution time')
   execution_time = matches[0]
   results.append(
       sample.Sample(
