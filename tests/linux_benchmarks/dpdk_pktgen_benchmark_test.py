@@ -217,6 +217,71 @@ class DpdkBenchmarkTestCase(parameterized.TestCase, unittest.TestCase):
 
   @parameterized.named_parameters(
       dict(
+          testcase_name='one_dpdk_nic',
+          sender_tertiary_mac=None,
+          receiver_tertiary_mac=None,
+          expected_pktgen_file='dpdk_pktgen/pktgen.pkt',
+          expected_ports=[
+              dpdk_pktgen_benchmark.PktgenPort(
+                  sender_ip='10.0.1.2',
+                  sender_mac='02:00:00:00:01:02',
+                  receiver_ip='10.0.1.3',
+                  receiver_mac='02:00:00:00:01:03',
+              ),
+          ],
+      ),
+      # On GCP the second DPDK NIC is Pktgen port 0.
+      dict(
+          testcase_name='two_dpdk_nics_on_gcp',
+          sender_tertiary_mac='02:00:00:00:02:02',
+          receiver_tertiary_mac='02:00:00:00:02:03',
+          expected_pktgen_file='dpdk_pktgen/pktgen_2nics.pkt',
+          expected_ports=[
+              dpdk_pktgen_benchmark.PktgenPort(
+                  sender_ip='10.0.2.2',
+                  sender_mac='02:00:00:00:02:02',
+                  receiver_ip='10.0.2.3',
+                  receiver_mac='02:00:00:00:02:03',
+              ),
+              dpdk_pktgen_benchmark.PktgenPort(
+                  sender_ip='10.0.1.2',
+                  sender_mac='02:00:00:00:01:02',
+                  receiver_ip='10.0.1.3',
+                  receiver_mac='02:00:00:00:01:03',
+              ),
+          ],
+      ),
+  )
+  @flagsaver.flagsaver(ip_addresses='INTERNAL')
+  def testPreparePktgen(
+      self,
+      sender_tertiary_mac,
+      receiver_tertiary_mac,
+      expected_pktgen_file,
+      expected_ports,
+  ):
+    sender_vm, receiver_vm = self.bm_spec.vms
+    sender_vm.CLOUD = 'GCP'
+    sender_vm.GetInternalIPs.return_value = ['10.0.0.2', '10.0.1.2', '10.0.2.2']
+    sender_vm.secondary_mac_addr = '02:00:00:00:01:02'
+    sender_vm.tertiary_mac_addr = sender_tertiary_mac
+    receiver_vm.GetInternalIPs.return_value = [
+        '10.0.0.3',
+        '10.0.1.3',
+        '10.0.2.3',
+    ]
+    receiver_vm.secondary_mac_addr = '02:00:00:00:01:03'
+    receiver_vm.tertiary_mac_addr = receiver_tertiary_mac
+
+    ports = dpdk_pktgen_benchmark.PreparePktgen(self.bm_spec)
+
+    sender_vm.PushDataFile.assert_called_once_with(
+        expected_pktgen_file, 'Pktgen-DPDK/pktgen.pkt'
+    )
+    self.assertEqual(ports, expected_ports)
+
+  @parameterized.named_parameters(
+      dict(
           testcase_name='single_port',
           total_pkts=600_000_000,
           duration=60,

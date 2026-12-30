@@ -247,6 +247,8 @@ class BenchmarkSpec:
     self.restore_spec = None
     self.freeze_path = None
 
+    # Replay files in DPDK port order, recorded by dpdk_pktgen_imix.Prepare.
+    self.dpdk_pktgen_imix_pcap_files: tuple[str, ...]
     # Used by huggingface_bert_pretraining
     self.path: str
     self.run_dir: str

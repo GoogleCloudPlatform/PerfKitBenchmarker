@@ -60,6 +60,16 @@ class PktgenStats:
     ) / int(self.sender_tx_pkts)  # pyrefly: ignore[bad-argument-type]
 
 
+@dataclasses.dataclass(frozen=True)
+class PktgenPort:
+  """Addresses of one Pktgen port and of the receiver port it sends to."""
+
+  sender_ip: str
+  sender_mac: str
+  receiver_ip: str
+  receiver_mac: str
+
+
 BENCHMARK_NAME = 'dpdk_pktgen'
 BENCHMARK_CONFIG = """
 dpdk_pktgen:
@@ -93,7 +103,7 @@ _DPDK_PKTGEN_PACKET_LOSS_THRESHOLDS = flags.DEFINE_multi_float(
     'Packet loss thresholds to record samples for.',
     lower_bound=0,
 )
-_DPDK_PKTGEN_NUM_FLOWS = flags.DEFINE_integer(
+DPDK_PKTGEN_NUM_FLOWS = flags.DEFINE_integer(
     'dpdk_pktgen_num_flows',
     200,
     'Number of flows to use by taking a range of source ports.',
@@ -135,7 +145,7 @@ _DPDK_PKTGEN_TX_BURST = flags.DEFINE_integer(
 _DPDK_PKTGEN_RX_BURST = flags.DEFINE_integer(
     'dpdk_pktgen_rx_burst', 64, 'The RX burst size.'
 )
-_DPDK_PKTGEN_TXD = flags.DEFINE_integer(
+DPDK_PKTGEN_TXD = flags.DEFINE_integer(
     'dpdk_pktgen_txd', 8192, 'The size of the TX descriptor ring size.'
 )
 _DPDK_PKTGEN_RXD = flags.DEFINE_integer(
@@ -157,6 +167,17 @@ _MAX_LCORES = flags.DEFINE_integer(
     'dpdk_pktgen_max_lcores',
     16,
     'Maximum number of logical cores to use.',
+)
+# These settings affect the command files, replay buffers or Pktgen build.
+# IMIX saves them so a later run-only invocation uses the prepared values.
+PREPARED_FLAGS = (
+    _DPDK_PKTGEN_DURATION,
+    DPDK_PKTGEN_NUM_FLOWS,
+    _DPDK_PKTGEN_RX_BURST,
+    _DPDK_PKTGEN_TX_BURST,
+    DPDK_PKTGEN_TXD,
+    dpdk_pktgen.DPDK_PKTGEN_MBUF_CACHE_SIZE,
+    dpdk_pktgen.DPDK_PKTGEN_MBUFS_PER_PORT_MULTIPLIER,
 )
 # This is the default rate defined in dpdk pktgen per NIC.
 _PKTGEN_DEFAULT_RATE = 50_000_000
@@ -223,6 +244,22 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
   Args:
     benchmark_spec: The benchmark specification.
   """
+  PreparePktgen(benchmark_spec)
+
+
+def PreparePktgen(
+    benchmark_spec: bm_spec.BenchmarkSpec, pktgen_file: str | None = None
+) -> list[PktgenPort]:
+  """Installs Pktgen and writes its command file on both VMs.
+
+  Args:
+    benchmark_spec: The benchmark specification.
+    pktgen_file: Command file template under `data/dpdk_pktgen` to use instead
+      of the range-mode template for the number of DPDK NICs.
+
+  Returns:
+    The addresses of each Pktgen port, in port order.
+  """
   sender_vm, receiver_vm = benchmark_spec.vms[:2]
   background_tasks.RunThreaded(
       lambda vm: vm.Install('dpdk_pktgen'),
@@ -260,7 +297,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
       and receiver_vm.tertiary_mac_addr
       and min(len(sender_vm_ips), len(receiver_vm_ips)) > 2
   ):
-    pktgen_file = _PKTGEN_2NIC_FILE
+    range_pktgen_file = _PKTGEN_2NIC_FILE
     sender_ips = sender_vm_ips[1:3]
     receiver_ips = receiver_vm_ips[1:3]
     sender_macs = [sender_vm.secondary_mac_addr, sender_vm.tertiary_mac_addr]
@@ -290,7 +327,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
       sender_macs.reverse()
       receiver_macs.reverse()
   else:
-    pktgen_file = _PKTGEN_FILE
+    range_pktgen_file = _PKTGEN_FILE
     sender_ips = [sender_vm_ips[1]]
     sender_macs = [sender_vm.secondary_mac_addr]
     receiver_ips = [receiver_vm_ips[1]]
@@ -302,7 +339,7 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
           sender_macs,  # pyrefly: ignore[bad-argument-type]
           receiver_ips,
           receiver_macs,  # pyrefly: ignore[bad-argument-type]
-          pktgen_file,
+          pktgen_file or range_pktgen_file,
       ),
       [sender_vm, receiver_vm],
   )
@@ -330,6 +367,12 @@ def Prepare(benchmark_spec: bm_spec.BenchmarkSpec) -> None:
       f'sudo sed -i "s/<DURATION>/{_DPDK_PKTGEN_DURATION.value}/g"'
       f' {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR}/pktgen.pkt'
   )
+  return [
+      PktgenPort(*addresses)  # pyrefly: ignore[bad-argument-type]
+      for addresses in zip(
+          sender_ips, sender_macs, receiver_ips, receiver_macs, strict=True
+      )
+  ]
 
 
 def PrepareVM(
@@ -356,7 +399,7 @@ def PrepareVM(
   # Updating src port numbers for multiple flows.
   vm.RemoteCommand(
       'sudo sed -i "s/1234 1234 1234 0/1234 1234'
-      f' {1233+_DPDK_PKTGEN_NUM_FLOWS.value} 1/g"'
+      f' {1233+DPDK_PKTGEN_NUM_FLOWS.value} 1/g"'
       f' {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR}/pktgen.pkt'
   )
   vm.RemoteCommand(
@@ -388,7 +431,7 @@ def PrepareVM(
   # Updating dst port numbers for multiple flows.
   vm.RemoteCommand(
       'sudo sed -i "s/5678 5678 5678 0/5678 5678'
-      f' {5677+_DPDK_PKTGEN_NUM_FLOWS.value} 1/g"'
+      f' {5677+DPDK_PKTGEN_NUM_FLOWS.value} 1/g"'
       f' {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR}/pktgen.pkt'
   )
   # Update burst sizes.
@@ -415,12 +458,29 @@ def IssueCommand(vm: linux_virtual_machine.BaseLinuxVirtualMachine, cmd: str):
 def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
   """Runs DPDK benchmarks across multiple core configurations.
 
+  Args:
+    benchmark_spec: The benchmark specification.
+
+  Returns:
+    A list of sample.Sample objects containing the performance results for the
+    best-performing core configuration for each packet loss threshold.
+  """
+  return RunBinarySearch(benchmark_spec)
+
+
+def RunBinarySearch(
+    benchmark_spec: bm_spec.BenchmarkSpec, sender_pktgen_args: str = ''
+) -> list[sample.Sample]:
+  """Finds the max packet rate across multiple core configurations.
+
   This function iterates through various combinations of Tx and Rx core settings
   to find the optimal configuration that maximizes the packet rate for different
   packet loss thresholds.
 
   Args:
     benchmark_spec: The benchmark specification.
+    sender_pktgen_args: Extra Pktgen arguments for the sender, with a leading
+      space.
 
   Returns:
     A list of sample.Sample objects containing the performance results for the
@@ -448,8 +508,8 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
       'dpdk_pktgen_lcores': num_lcores,
       'dpdk_pktgen_num_memory_channels': num_memory_channels,
       'dpdk_pktgen_duration': _DPDK_PKTGEN_DURATION.value,
-      'dpdk_pktgen_num_flows': _DPDK_PKTGEN_NUM_FLOWS.value,
-      'dpdk_pktgen_txd': _DPDK_PKTGEN_TXD.value,
+      'dpdk_pktgen_num_flows': DPDK_PKTGEN_NUM_FLOWS.value,
+      'dpdk_pktgen_txd': DPDK_PKTGEN_TXD.value,
       'dpdk_pktgen_rxd': _DPDK_PKTGEN_RXD.value,
       'dpdk_pktgen_mbuf_cache_sizes': (
           dpdk_pktgen.DPDK_PKTGEN_MBUF_CACHE_SIZE.value
@@ -708,8 +768,9 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
           f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l {tx_lcores_arg}'
           f' -n {num_memory_channels}{eal_tx_args} --'
-          f' --txd={_DPDK_PKTGEN_TXD.value}'
+          f' --txd={DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{tx_cores_arg}'
+          f'{sender_pktgen_args}'
           ' -f pktgen.pkt'
           f' > {_STDOUT_LOG_FILE} 2>&1'
       )
@@ -717,7 +778,7 @@ def Run(benchmark_spec: bm_spec.BenchmarkSpec) -> list[sample.Sample]:
           f'cd {dpdk_pktgen.DPDK_PKTGEN_GIT_REPO_DIR} &&'
           f' sudo{pktgen_env_var} ./usr/local/bin/pktgen -l {rx_lcores_arg}'
           f' -n {num_memory_channels}{eal_rx_args} --'
-          f' --txd={_DPDK_PKTGEN_TXD.value}'
+          f' --txd={DPDK_PKTGEN_TXD.value}'
           f' --rxd={_DPDK_PKTGEN_RXD.value}{rx_cores_arg}'
           ' -f pktgen.pkt'
           f' > {_STDOUT_LOG_FILE} 2>&1'

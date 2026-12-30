@@ -323,6 +323,8 @@
 -   Add neper_benchmark for testing highly concurrent networking workloads.
 -   Add ability to collect System RAM size from `/proc/iomem` with
     `--collect_iomem`.
+-   Add the dpdk_pktgen_imix benchmark with a configurable mix of Ethernet frame
+    sizes that defaults to 60% 64-byte, 20% 570-byte and 20% 1518-byte frames.
 
 ### Enhancements:
 
