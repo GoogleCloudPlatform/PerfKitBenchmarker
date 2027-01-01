@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: sysbench
+  name: {{ job_name | default('sysbench') }}
   {% if k8s_namespace -%}
   namespace: {{ k8s_namespace }}
   {%- endif %}
@@ -30,6 +30,7 @@ spec:
                 values:
                 - sysbench
             topologyKey: "kubernetes.io/hostname"
+{%- if not skip_prepare %}
       initContainers:
         - name: sysbench-prepare
           image: {{ image }}
@@ -93,6 +94,7 @@ spec:
 {%- endif %}
                 prepare
               {% endif %}
+{%- endif %}
       containers:
         - name: sysbench
           image: {{ image }}

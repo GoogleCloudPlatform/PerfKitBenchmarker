@@ -17,6 +17,7 @@
 import unittest
 from unittest import mock
 from absl import flags
+from perfkitbenchmarker import errors
 from perfkitbenchmarker.linux_benchmarks.kubernetes import kubernetes_mysql_sysbench_benchmark
 from perfkitbenchmarker.resources.container_service import kubectl
 from perfkitbenchmarker.resources.container_service import kubernetes_commands
@@ -378,6 +379,109 @@ Threads fairness:
     self.assertNotIn('--mysql-ignore-errors', rendered_manifest)
     tps_sample = next(s for s in samples if s.metric == 'tps')
     self.assertNotIn('sysbench_rand_type', tps_sample.metadata)
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_MultiThreadSweepJobNamingAndSinglePrepare(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 8
+    FLAGS.sysbench_table_size = 50000000
+    FLAGS.sysbench_run_threads = [64, 128]
+    FLAGS.sysbench_run_seconds = 300
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.side_effect = [
+        {'job/sysbench-t64'},
+        {'job/sysbench-t128'},
+    ]
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    self.assertEqual(mock_write_apply_manifest.call_count, 2)
+    first_manifest = mock_write_apply_manifest.call_args_list[0].args[0]
+    second_manifest = mock_write_apply_manifest.call_args_list[1].args[0]
+    self.assertNotEmpty(list(yaml.safe_load_all(first_manifest)))
+    self.assertNotEmpty(list(yaml.safe_load_all(second_manifest)))
+    self.assertIn('name: sysbench-t64', first_manifest)
+    self.assertIn('sysbench-prepare', first_manifest)
+    self.assertIn('name: sysbench-t128', second_manifest)
+    self.assertNotIn('sysbench-prepare', second_manifest)
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_MultiThreadSweepEmitsMaxMetrics(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 8
+    FLAGS.sysbench_table_size = 50000000
+    FLAGS.sysbench_run_threads = [64, 128]
+    FLAGS.sysbench_run_seconds = 300
+
+    logs_t64 = self._MOCK_LOGS
+    logs_t128 = self._MOCK_LOGS.replace(
+        '10 (1.0 per sec.)', '50 (5.0 per sec.)'
+    ).replace('160 (16.0 per sec.)', '800 (80.0 per sec.)')
+    mock_run_kubectl.side_effect = [
+        (logs_t64, '', 0),
+        (logs_t128, '', 0),
+    ]
+    mock_write_apply_manifest.side_effect = [
+        {'job/sysbench-t64'},
+        {'job/sysbench-t128'},
+    ]
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    max_tps = next(s for s in samples if s.metric == 'max_tps')
+    max_qps = next(s for s in samples if s.metric == 'max_qps')
+    self.assertEqual(max_tps.value, 5.0)
+    self.assertEqual(max_qps.value, 80.0)
+    self.assertEqual(max_qps.metadata['sysbench_threads'], 128)
+    self.assertEqual(max_qps.metadata['searched_thread_counts'], [64, 128])
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_LogsJobDebugInfoWhenJobWaitFails(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 1
+    FLAGS.sysbench_table_size = 10000
+    FLAGS.sysbench_run_threads = [1]
+    FLAGS.sysbench_run_seconds = 10
+
+    mock_run_kubectl.return_value = ('', '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.side_effect = errors.VmUtil.IssueCommandTimeoutError(
+        'kubectl wait timed out'
+    )
+
+    with self.assertRaises(errors.VmUtil.IssueCommandTimeoutError):
+      kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    kubectl_commands = [
+        call.args[0] for call in mock_run_kubectl.call_args_list
+    ]
+    self.assertTrue(
+        any('job-name=sysbench' in command for command in kubectl_commands)
+    )
+    self.assertFalse(
+        any('app=sysbench' in command for command in kubectl_commands)
+    )
+
+  def testCheckPrerequisites_RejectsInvalidThreadCounts(self):
+    for invalid_threads in ([], [0], [-1], [64, 64]):
+      FLAGS.sysbench_run_threads = invalid_threads
+      with self.assertRaises(errors.Setup.InvalidFlagConfigurationError):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
 
 
 if __name__ == '__main__':

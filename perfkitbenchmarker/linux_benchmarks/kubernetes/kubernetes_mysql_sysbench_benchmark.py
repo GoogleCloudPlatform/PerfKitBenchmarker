@@ -15,6 +15,7 @@
 """Run sysbench against MySQL on a K8s cluster."""
 
 import base64
+import copy
 import os
 import re
 import shlex
@@ -28,6 +29,7 @@ from perfkitbenchmarker import benchmark_spec
 from perfkitbenchmarker import configs
 from perfkitbenchmarker import errors
 from perfkitbenchmarker import sample
+from perfkitbenchmarker import vm_util
 
 # Import sysbench_benchmark to reuse its flags
 from perfkitbenchmarker.linux_benchmarks import sysbench_benchmark  # pylint: disable=unused-import
@@ -39,6 +41,14 @@ FLAGS = flags.FLAGS
 
 
 _FOUR_HOURS_TIMEOUT = 14400
+
+# Errors raised while waiting for the sysbench Job: a failed or timed out
+# `kubectl wait`, or the overall wait deadline being exceeded.
+_SYSBENCH_JOB_WAIT_ERRORS = (
+    errors.VmUtil.IssueCommandError,
+    errors.VmUtil.IssueCommandTimeoutError,
+    vm_util.TimeoutExceededRetryError,
+)
 
 flags.DEFINE_string(
     'kubernetes_mysql_sysbench_image',
@@ -157,7 +167,21 @@ def _GetPassword() -> str:
 
 def CheckPrerequisites(_):
   """Verifies that benchmark setup is correct."""
-  pass
+  thread_counts = list(FLAGS.sysbench_run_threads)
+  if not thread_counts:
+    raise errors.Setup.InvalidFlagConfigurationError(
+        '--sysbench_run_threads must not be empty.'
+    )
+  if any(t <= 0 for t in thread_counts):
+    raise errors.Setup.InvalidFlagConfigurationError(
+        '--sysbench_run_threads must contain only positive integers, got '
+        f'{thread_counts}.'
+    )
+  if len(set(thread_counts)) != len(thread_counts):
+    raise errors.Setup.InvalidFlagConfigurationError(
+        '--sysbench_run_threads must not contain duplicate values, got '
+        f'{thread_counts}.'
+    )
 
 
 def GetConfig(user_config: dict[str, Any]) -> dict[str, Any]:
@@ -434,48 +458,53 @@ def Prepare(bm_spec: _BenchmarkSpec) -> None:
     raise
 
 
-def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
-  """Run the benchmark."""
-  if bm_spec.container_registry and not FLAGS.static_container_image:
-    full_image = bm_spec.container_registry.GetFullRegistryTag(
-        FLAGS.kubernetes_mysql_sysbench_image
-    )
-  else:
-    full_image = FLAGS.kubernetes_mysql_sysbench_image
+def _QuoteOrNone(value: str | None) -> str | None:
+  """Returns the shell-quoted value, or None if the value is unset."""
+  return shlex.quote(value) if value else None
 
-  # Check if the specified sysbench version is legacy (1.0.x)
-  use_legacy_ssl = True
 
-  # Apply Sysbench Job manifest
+def _RunSysbenchJob(
+    full_image: str,
+    thread_count: int,
+    manifest_job_name: str,
+    skip_prepare: bool,
+    use_legacy_ssl: bool,
+) -> str:
+  """Runs one sysbench Job to completion and returns its logs.
+
+  Args:
+    full_image: The sysbench container image to run.
+    thread_count: The number of sysbench threads for this run.
+    manifest_job_name: The name to give the Kubernetes Job.
+    skip_prepare: Whether to skip the sysbench prepare step because the dataset
+      is already loaded.
+    use_legacy_ssl: Whether to pass sysbench 1.0.x SSL flags.
+
+  Returns:
+    The logs of the completed sysbench Job.
+
+  Raises:
+    errors.Benchmarks.RunError: If the Job is not created or fails.
+  """
   created_resources = kubernetes_commands.ApplyManifest(
       'container/kubernetes_mysql_sysbench/kubernetes_sysbench_job.yaml.j2',
       k8s_namespace=FLAGS.kubernetes_mysql_sysbench_namespace,
+      job_name=manifest_job_name,
+      skip_prepare=skip_prepare,
       image=full_image,
       tables=FLAGS.sysbench_tables,
       table_size=FLAGS.sysbench_table_size,
-      threads=FLAGS.sysbench_run_threads[0],
+      threads=thread_count,
       prepare_threads=min(FLAGS.sysbench_tables, 128),
       time=FLAGS.sysbench_run_seconds,
       mysql_db='sbtest',
       mysql_user='bench_user',
       mysql_password=_GetPassword(),
       use_legacy_ssl=use_legacy_ssl,
-      db_ps_mode=(
-          shlex.quote(_SYSBENCH_DB_PS_MODE.value)
-          if _SYSBENCH_DB_PS_MODE.value
-          else None
-      ),
+      db_ps_mode=_QuoteOrNone(_SYSBENCH_DB_PS_MODE.value),
       skip_trx=_SYSBENCH_SKIP_TRX.value,
-      rand_type=(
-          shlex.quote(_SYSBENCH_RAND_TYPE.value)
-          if _SYSBENCH_RAND_TYPE.value
-          else None
-      ),
-      mysql_ignore_errors=(
-          shlex.quote(_SYSBENCH_MYSQL_IGNORE_ERRORS.value)
-          if _SYSBENCH_MYSQL_IGNORE_ERRORS.value
-          else None
-      ),
+      rand_type=_QuoteOrNone(_SYSBENCH_RAND_TYPE.value),
+      mysql_ignore_errors=_QuoteOrNone(_SYSBENCH_MYSQL_IGNORE_ERRORS.value),
   )
 
   job_name = None
@@ -488,7 +517,11 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
         f'Could not find sysbench Job resource in: {created_resources}'
     )
 
-  logging.info('Waiting for sysbench Job %s to complete...', job_name)
+  logging.info(
+      'Waiting for sysbench Job %s (threads=%d) to complete...',
+      job_name,
+      thread_count,
+  )
   try:
     condition = kubernetes_commands.WaitForResourceForMultiConditions(
         f'jobs/{job_name}',
@@ -496,12 +529,12 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
         namespace=FLAGS.kubernetes_mysql_sysbench_namespace,
         timeout=FLAGS.sysbench_run_seconds + _FOUR_HOURS_TIMEOUT,
     )
-  except Exception as e:
-    logging.error('Sysbench job wait timed out or failed: %s', e)
+  except _SYSBENCH_JOB_WAIT_ERRORS:
+    logging.exception('Sysbench job wait timed out or failed')
     ns = FLAGS.kubernetes_mysql_sysbench_namespace or 'default'
     _LogDebugInfo(
         ns=ns,
-        label_selector='app=sysbench',
+        label_selector=f'job-name={job_name}',
         resource_name=f'job/{job_name}',
         log_tail=500,
     )
@@ -521,11 +554,14 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
     raise errors.Benchmarks.RunError(f"Sysbench job '{job_name}' failed.")
 
   logging.info('Sysbench job %s completed successfully.', job_name)
+  return logs
 
-  # Parse results
+
+def _GetRunMetadata(thread_count: int) -> dict[str, Any]:
+  """Returns the sample metadata for a sysbench run at thread_count."""
   metadata = sysbench_benchmark.CreateMetadataFromFlags()
   metadata.update({
-      'sysbench_threads': FLAGS.sysbench_run_threads[0],
+      'sysbench_threads': thread_count,
       'kubernetes_mysql_sysbench_image': FLAGS.kubernetes_mysql_sysbench_image,
       'kubernetes_mysql_version': FLAGS.kubernetes_mysql_version,
       'kubernetes_mysql_sysbench_namespace': (
@@ -547,10 +583,57 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
     metadata['sysbench_mysql_ignore_errors'] = (
         _SYSBENCH_MYSQL_IGNORE_ERRORS.value
     )
+  return metadata
+
+
+def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
+  """Run the benchmark."""
+  if bm_spec.container_registry and not FLAGS.static_container_image:
+    full_image = bm_spec.container_registry.GetFullRegistryTag(
+        FLAGS.kubernetes_mysql_sysbench_image
+    )
+  else:
+    full_image = FLAGS.kubernetes_mysql_sysbench_image
+
+  # Check if the specified sysbench version is legacy (1.0.x)
+  use_legacy_ssl = True
 
   samples = []
-  samples.extend(sysbench.ParseSysbenchTransactions(logs, metadata))
-  samples.extend(sysbench.ParseSysbenchLatency([logs], metadata))
+  max_transactions: dict[str, sample.Sample] = {}
+  thread_counts = list(FLAGS.sysbench_run_threads)
+  is_multi_thread = len(thread_counts) > 1
+
+  for i, thread_count in enumerate(thread_counts):
+    logs = _RunSysbenchJob(
+        full_image=full_image,
+        thread_count=thread_count,
+        manifest_job_name=(
+            f'sysbench-t{thread_count}' if is_multi_thread else 'sysbench'
+        ),
+        skip_prepare=i > 0,
+        use_legacy_ssl=use_legacy_ssl,
+    )
+    metadata = _GetRunMetadata(thread_count)
+    current_transactions = sysbench.ParseSysbenchTransactions(logs, metadata)
+    samples.extend(current_transactions)
+    samples.extend(sysbench.ParseSysbenchLatency([logs], metadata))
+    for item in current_transactions:
+      current_max = max_transactions.get(item.metric)
+      if not current_max or current_max.value < item.value:
+        max_transactions[item.metric] = item
+
+  if is_multi_thread:
+    for item in max_transactions.values():
+      max_metadata = copy.deepcopy(item.metadata)
+      max_metadata['searched_thread_counts'] = thread_counts
+      samples.append(
+          sample.Sample(
+              'max_' + item.metric,
+              item.value,
+              item.unit,
+              metadata=max_metadata,
+          )
+      )
 
   return samples
 
