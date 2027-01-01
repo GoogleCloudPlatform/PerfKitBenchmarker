@@ -18,7 +18,8 @@ RUN apt-get -y install libmysqlclient-dev libssl-dev
 # For PostgreSQL support
 RUN apt-get -y install libpq-dev
 
-RUN git clone --branch $sysbench_version https://github.com/akopytov/sysbench.git sysbench
+RUN git clone https://github.com/akopytov/sysbench.git sysbench && \
+    git -C sysbench checkout "$sysbench_version"
 
 WORKDIR sysbench
 RUN ./autogen.sh

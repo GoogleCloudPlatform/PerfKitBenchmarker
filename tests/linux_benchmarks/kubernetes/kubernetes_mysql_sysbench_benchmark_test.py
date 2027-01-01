@@ -274,7 +274,6 @@ Threads fairness:
     FLAGS.sysbench_table_size = 10000
     FLAGS.sysbench_run_threads = [1]
     FLAGS.sysbench_run_seconds = 10
-    FLAGS.sysbench_version = None  # Default
 
     mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
     mock_apply_manifest.return_value = {'job/sysbench'}
@@ -681,6 +680,63 @@ Threads fairness:
     tps_sample = next(s for s in samples if s.metric == 'tps')
     self.assertNotIn('storage_provisioned_iops', tps_sample.metadata)
     self.assertNotIn('storage_provisioned_throughput', tps_sample.metadata)
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_ModernSSLForSysbench11Commit(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 1
+    FLAGS.sysbench_table_size = 10000
+    FLAGS.sysbench_run_threads = [1]
+    FLAGS.sysbench_run_seconds = 10
+    FLAGS.sysbench_version = 'df89d34c410a2277e19f77e47e535d0890b2029b'
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    rendered_manifest = mock_write_apply_manifest.call_args.args[0]
+    self.assertNotEmpty(list(yaml.safe_load_all(rendered_manifest)))
+    self.assertIn('--mysql-ssl=REQUIRED', rendered_manifest)
+    self.assertIn('--mysql-ssl-ca=/etc/mysql/ssl/ca.pem', rendered_manifest)
+    self.assertNotIn('--mysql-ssl=on', rendered_manifest)
+    tps_sample = next(s for s in samples if s.metric == 'tps')
+    self.assertEqual(
+        tps_sample.metadata['sysbench_version'],
+        'df89d34c410a2277e19f77e47e535d0890b2029b',
+    )
+
+  def testCheckPrerequisites_NonDefaultSysbenchVersionRequiresStaticImage(self):
+    FLAGS.sysbench_run_threads = [64]
+    for version in ('1.0.19', 'df89d34c410a2277e19f77e47e535d0890b2029b'):
+      FLAGS.sysbench_version = version
+      with self.subTest(version=version, case='default_image_non_static'):
+        FLAGS.static_container_image = False
+        FLAGS.kubernetes_mysql_sysbench_image = 'sysbench'
+        with self.assertRaises(errors.Setup.InvalidFlagConfigurationError):
+          kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+
+      with self.subTest(version=version, case='default_image_static'):
+        FLAGS.static_container_image = True
+        FLAGS.kubernetes_mysql_sysbench_image = 'sysbench'
+        with self.assertRaises(errors.Setup.InvalidFlagConfigurationError):
+          kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+
+      with self.subTest(version=version, case='custom_image_non_static'):
+        FLAGS.static_container_image = False
+        FLAGS.kubernetes_mysql_sysbench_image = 'gcr.io/project/sysbench:1.1'
+        with self.assertRaises(errors.Setup.InvalidFlagConfigurationError):
+          kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+
+      with self.subTest(version=version, case='custom_image_static'):
+        FLAGS.static_container_image = True
+        FLAGS.kubernetes_mysql_sysbench_image = 'gcr.io/project/sysbench:1.1'
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
 
 
 if __name__ == '__main__':

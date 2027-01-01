@@ -284,6 +284,18 @@ def CheckPrerequisites(benchmark_config):
       boot_disk_type = getattr(default_vm_spec, 'boot_disk_type', None)
     if isinstance(boot_disk_type, str) and boot_disk_type:
       _ValidateStorageProvisioningStorageType(boot_disk_type)
+  sysbench_version = sysbench.SYSBENCH_VERSION.value
+  if sysbench_version != sysbench.DEFAULT_RELEASE_TAG and (
+      not FLAGS.static_container_image
+      or FLAGS.kubernetes_mysql_sysbench_image == 'sysbench'
+  ):
+    raise errors.Setup.InvalidFlagConfigurationError(
+        '--sysbench_version other than the default '
+        f'{sysbench.DEFAULT_RELEASE_TAG} requires '
+        '--static_container_image=True and a prebuilt '
+        '--kubernetes_mysql_sysbench_image, because '
+        'container_registry.GetOrBuild does not forward Docker --build-arg.'
+    )
 
 
 def GetConfig(user_config: dict[str, Any]) -> dict[str, Any]:
@@ -704,6 +716,9 @@ def _GetRunMetadata(thread_count: int) -> dict[str, Any]:
     metadata['storage_provisioned_throughput'] = (
         _STORAGE_PROVISIONED_THROUGHPUT.value
     )
+  sysbench_version = sysbench.SYSBENCH_VERSION.value
+  if sysbench_version:
+    metadata['sysbench_version'] = sysbench_version
   return metadata
 
 
@@ -717,7 +732,8 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
     full_image = FLAGS.kubernetes_mysql_sysbench_image
 
   # Check if the specified sysbench version is legacy (1.0.x)
-  use_legacy_ssl = True
+  sysbench_version = sysbench.SYSBENCH_VERSION.value
+  use_legacy_ssl = not sysbench_version or sysbench_version.startswith('1.0')
 
   samples = []
   max_transactions: dict[str, sample.Sample] = {}
