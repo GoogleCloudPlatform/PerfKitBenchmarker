@@ -483,6 +483,205 @@ Threads fairness:
       with self.assertRaises(errors.Setup.InvalidFlagConfigurationError):
         kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
 
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForRollout')
+  def testPrepare_StorageProvisionedIopsAndThroughputRendered(
+      self, mock_wait_rollout, mock_write_apply_manifest
+  ):
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = '2400Mi'
+
+    mock_bm_spec = mock.MagicMock()
+    mock_bm_spec.container_cluster.CLOUD = 'GCP'
+    mock_nodepool = mock.MagicMock()
+    mock_nodepool.disk_type = 'hyperdisk-balanced'
+    mock_bm_spec.container_cluster.nodepools = {'servers': mock_nodepool}
+    mock_bm_spec.container_cluster.default_nodepool = mock_nodepool
+    mock_write_apply_manifest.return_value = ['statefulset/mysql']
+
+    kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    rendered_manifest = mock_write_apply_manifest.call_args.args[0]
+    docs = [d for d in yaml.safe_load_all(rendered_manifest) if d]
+    self.assertNotEmpty(docs)
+    self.assertEqual(
+        docs[0]['parameters']['provisioned-iops-on-create'], '160000'
+    )
+    self.assertEqual(
+        docs[0]['parameters']['provisioned-throughput-on-create'], '2400Mi'
+    )
+
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForRollout')
+  def testPrepare_DefaultOmitsStorageProvisionedIopsAndThroughput(
+      self, mock_wait_rollout, mock_write_apply_manifest
+  ):
+    mock_bm_spec = mock.MagicMock()
+    mock_bm_spec.container_cluster.CLOUD = 'GCP'
+    mock_nodepool = mock.MagicMock()
+    mock_nodepool.disk_type = 'hyperdisk-balanced'
+    mock_bm_spec.container_cluster.nodepools = {'servers': mock_nodepool}
+    mock_bm_spec.container_cluster.default_nodepool = mock_nodepool
+    mock_write_apply_manifest.return_value = ['statefulset/mysql']
+
+    kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    rendered_manifest = mock_write_apply_manifest.call_args.args[0]
+    docs = [d for d in yaml.safe_load_all(rendered_manifest) if d]
+    self.assertNotEmpty(docs)
+    self.assertNotIn('provisioned-iops-on-create', docs[0]['parameters'])
+    self.assertNotIn('provisioned-throughput-on-create', docs[0]['parameters'])
+
+  def testPrepare_RejectsStorageProvisioningOnNonGcpCloud(self):
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+    mock_bm_spec = mock.MagicMock()
+    mock_bm_spec.container_cluster.CLOUD = 'AWS'
+    with self.assertRaises(errors.Config.InvalidValue):
+      kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+  def testCheckPrerequisites_RejectsStorageProvisioningOnNonGcpCloud(self):
+    FLAGS.sysbench_run_threads = [64]
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+    mock_config = mock.MagicMock()
+    mock_config.container_cluster.cloud = 'AWS'
+    with self.assertRaises(errors.Config.InvalidValue):
+      kubernetes_mysql_sysbench_benchmark.CheckPrerequisites(mock_config)
+
+  def testCheckPrerequisites_RejectsIncompatibleBootDiskType(self):
+    FLAGS.sysbench_run_threads = [64]
+    mock_server_pool = mock.MagicMock()
+    mock_config = mock.MagicMock()
+    mock_config.container_cluster.cloud = 'GCP'
+    mock_config.container_cluster.nodepools = {'servers': mock_server_pool}
+
+    with self.subTest('iops_on_pd_ssd'):
+      mock_server_pool.vm_spec.boot_disk_type = 'pd-ssd'
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = None
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites(mock_config)
+
+    with self.subTest('throughput_on_hyperdisk_extreme'):
+      mock_server_pool.vm_spec.boot_disk_type = 'hyperdisk-extreme'
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = None
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = '2400Mi'
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites(mock_config)
+
+  def testRuntimeValidation_RejectsInvalidStorageProvisioningOverrides(self):
+    FLAGS.sysbench_run_threads = [64]
+    mock_bm_spec = mock.MagicMock()
+    mock_bm_spec.container_cluster.CLOUD = 'GCP'
+    mock_nodepool = mock.MagicMock()
+    mock_nodepool.disk_type = 'hyperdisk-balanced'
+    mock_bm_spec.container_cluster.nodepools = {'servers': mock_nodepool}
+    mock_bm_spec.container_cluster.default_nodepool = mock_nodepool
+
+    with self.subTest('non_positive_iops'):
+      FLAGS['kubernetes_mysql_sysbench_storage_provisioned_iops'].value = 0
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = None
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    with self.subTest('yaml_injection_throughput'):
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = None
+      FLAGS['kubernetes_mysql_sysbench_storage_provisioned_throughput'].parse(
+          '2400Mi"\n  evil: "val'
+      )
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    with self.subTest('unicode_digits_throughput'):
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = None
+      FLAGS['kubernetes_mysql_sysbench_storage_provisioned_throughput'].parse(
+          '2٤00Mi'
+      )
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    with self.subTest('bare_integer_throughput_missing_mi_suffix'):
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = None
+      FLAGS['kubernetes_mysql_sysbench_storage_provisioned_throughput'].parse(
+          '2400'
+      )
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.CheckPrerequisites({})
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+  def testPrepare_RejectsIncompatibleStorageTypeForProvisioning(self):
+    mock_bm_spec = mock.MagicMock()
+    mock_bm_spec.container_cluster.CLOUD = 'GCP'
+    mock_nodepool = mock.MagicMock()
+    mock_bm_spec.container_cluster.nodepools = {'servers': mock_nodepool}
+    mock_bm_spec.container_cluster.default_nodepool = mock_nodepool
+
+    with self.subTest('iops_on_pd_ssd'):
+      mock_nodepool.disk_type = 'pd-ssd'
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = None
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+    with self.subTest('throughput_on_hyperdisk_extreme'):
+      mock_nodepool.disk_type = 'hyperdisk-extreme'
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = None
+      FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = '2400Mi'
+      with self.assertRaises(errors.Config.InvalidValue):
+        kubernetes_mysql_sysbench_benchmark.Prepare(mock_bm_spec)
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_RecordsStorageProvisioningMetadata(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 1
+    FLAGS.sysbench_table_size = 10000
+    FLAGS.sysbench_run_threads = [1]
+    FLAGS.sysbench_run_seconds = 10
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_iops = 160000
+    FLAGS.kubernetes_mysql_sysbench_storage_provisioned_throughput = '2400Mi'
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+    tps_sample = next(s for s in samples if s.metric == 'tps')
+    self.assertEqual(tps_sample.metadata['storage_provisioned_iops'], 160000)
+    self.assertEqual(
+        tps_sample.metadata['storage_provisioned_throughput'], '2400Mi'
+    )
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_OmitsStorageProvisioningMetadataByDefault(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 1
+    FLAGS.sysbench_table_size = 10000
+    FLAGS.sysbench_run_threads = [1]
+    FLAGS.sysbench_run_seconds = 10
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+    tps_sample = next(s for s in samples if s.metric == 'tps')
+    self.assertNotIn('storage_provisioned_iops', tps_sample.metadata)
+    self.assertNotIn('storage_provisioned_throughput', tps_sample.metadata)
+
 
 if __name__ == '__main__':
   unittest.main()

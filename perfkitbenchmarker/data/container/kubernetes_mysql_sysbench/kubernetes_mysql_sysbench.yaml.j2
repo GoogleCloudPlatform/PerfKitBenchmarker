@@ -11,6 +11,12 @@ reclaimPolicy: Delete
 allowVolumeExpansion: true
 parameters:
   type: {{ storage_type }}
+{%- if storage_provisioned_iops is not none %}
+  provisioned-iops-on-create: "{{ storage_provisioned_iops }}"
+{%- endif %}
+{%- if storage_provisioned_throughput %}
+  provisioned-throughput-on-create: "{{ storage_provisioned_throughput }}"
+{%- endif %}
 ---
 {%- endif %}
 

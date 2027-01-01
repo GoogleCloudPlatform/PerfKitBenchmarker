@@ -109,12 +109,49 @@ flags.register_validator(
     'comma-separated list of integer error codes.',
 )
 
+_STORAGE_PROVISIONED_IOPS = flags.DEFINE_integer(
+    'kubernetes_mysql_sysbench_storage_provisioned_iops',
+    None,
+    'Optional provisioned-iops-on-create parameter for the GCP StorageClass '
+    '(e.g., 160000 for hyperdisk-balanced).',
+    lower_bound=1,
+)
+
+_STORAGE_THROUGHPUT_REGEX = re.compile(r'[1-9][0-9]*Mi', re.ASCII)
+
+_STORAGE_PROVISIONED_THROUGHPUT = flags.DEFINE_string(
+    'kubernetes_mysql_sysbench_storage_provisioned_throughput',
+    None,
+    'Optional provisioned-throughput-on-create parameter for the GCP '
+    'StorageClass in MiB/s with the Mi suffix (e.g., 2400Mi for '
+    'hyperdisk-balanced).',
+)
+flags.register_validator(
+    _STORAGE_PROVISIONED_THROUGHPUT,
+    lambda value: (
+        value is None or bool(_STORAGE_THROUGHPUT_REGEX.fullmatch(value))
+    ),
+    '--kubernetes_mysql_sysbench_storage_provisioned_throughput must be a '
+    'positive integer in MiB/s with the Mi suffix (e.g., 2400Mi).',
+)
+
 
 _CLOUD_TO_PROVISIONER = {
     'GCP': 'pd.csi.storage.gke.io',
     'AWS': 'ebs.csi.aws.com',
     'Azure': 'kubernetes.io/azure-disk',
 }
+_PROVISIONED_IOPS_STORAGE_TYPES = (
+    'hyperdisk-balanced',
+    'hyperdisk-balanced-high-availability',
+    'hyperdisk-extreme',
+    'pd-extreme',
+)
+_PROVISIONED_THROUGHPUT_STORAGE_TYPES = (
+    'hyperdisk-balanced',
+    'hyperdisk-balanced-high-availability',
+    'hyperdisk-throughput',
+)
 
 BENCHMARK_NAME = 'kubernetes_mysql_sysbench'
 BENCHMARK_CONFIG = """
@@ -165,7 +202,48 @@ def _GetPassword() -> str:
   return (FLAGS.run_uri or 'test_uri') + '_P3rfk1tbenchm4rker#'
 
 
-def CheckPrerequisites(_):
+def _ValidateStorageProvisioningFlags() -> None:
+  """Validates provisioned IOPS and throughput flag values at runtime."""
+  iops = _STORAGE_PROVISIONED_IOPS.value
+  if iops is not None and iops < 1:
+    raise errors.Config.InvalidValue(
+        '--kubernetes_mysql_sysbench_storage_provisioned_iops must be >= 1, '
+        f'got {iops!r}.'
+    )
+  throughput = _STORAGE_PROVISIONED_THROUGHPUT.value
+  if throughput is not None and not _STORAGE_THROUGHPUT_REGEX.fullmatch(
+      throughput
+  ):
+    raise errors.Config.InvalidValue(
+        '--kubernetes_mysql_sysbench_storage_provisioned_throughput must be a '
+        'positive integer in MiB/s with the Mi suffix (e.g., 2400Mi), got '
+        f'{throughput!r}.'
+    )
+
+
+def _ValidateStorageProvisioningStorageType(storage_type: str) -> None:
+  """Validates that storage_type supports configured provisioning flags."""
+  if (
+      _STORAGE_PROVISIONED_IOPS.value is not None
+      and storage_type not in _PROVISIONED_IOPS_STORAGE_TYPES
+  ):
+    raise errors.Config.InvalidValue(
+        '--kubernetes_mysql_sysbench_storage_provisioned_iops is only '
+        f'supported for {_PROVISIONED_IOPS_STORAGE_TYPES}, got '
+        f'storage_type={storage_type!r}.'
+    )
+  if (
+      _STORAGE_PROVISIONED_THROUGHPUT.value
+      and storage_type not in _PROVISIONED_THROUGHPUT_STORAGE_TYPES
+  ):
+    raise errors.Config.InvalidValue(
+        '--kubernetes_mysql_sysbench_storage_provisioned_throughput is only '
+        f'supported for {_PROVISIONED_THROUGHPUT_STORAGE_TYPES}, got '
+        f'storage_type={storage_type!r}.'
+    )
+
+
+def CheckPrerequisites(benchmark_config):
   """Verifies that benchmark setup is correct."""
   thread_counts = list(FLAGS.sysbench_run_threads)
   if not thread_counts:
@@ -182,6 +260,30 @@ def CheckPrerequisites(_):
         '--sysbench_run_threads must not contain duplicate values, got '
         f'{thread_counts}.'
     )
+  _ValidateStorageProvisioningFlags()
+  if (
+      _STORAGE_PROVISIONED_IOPS.value is not None
+      or _STORAGE_PROVISIONED_THROUGHPUT.value
+  ):
+    container_cluster = getattr(benchmark_config, 'container_cluster', None)
+    cloud = getattr(container_cluster, 'cloud', None)
+    if cloud is not None and cloud != 'GCP':
+      raise errors.Config.InvalidValue(
+          '--kubernetes_mysql_sysbench_storage_provisioned_iops and '
+          '--kubernetes_mysql_sysbench_storage_provisioned_throughput are '
+          f'supported only on GCP, got cloud={cloud!r}.'
+      )
+    nodepools = getattr(container_cluster, 'nodepools', None)
+    server_nodepool = (
+        nodepools.get('servers') if isinstance(nodepools, dict) else None
+    )
+    server_vm_spec = getattr(server_nodepool, 'vm_spec', None)
+    boot_disk_type = getattr(server_vm_spec, 'boot_disk_type', None)
+    if not isinstance(boot_disk_type, str) or not boot_disk_type:
+      default_vm_spec = getattr(container_cluster, 'vm_spec', None)
+      boot_disk_type = getattr(default_vm_spec, 'boot_disk_type', None)
+    if isinstance(boot_disk_type, str) and boot_disk_type:
+      _ValidateStorageProvisioningStorageType(boot_disk_type)
 
 
 def GetConfig(user_config: dict[str, Any]) -> dict[str, Any]:
@@ -410,6 +512,16 @@ def Prepare(bm_spec: _BenchmarkSpec) -> None:
   cloud = bm_spec.container_cluster.CLOUD
   if cloud not in _CLOUD_TO_PROVISIONER:
     raise errors.Benchmarks.RunError(f'Unsupported cloud provider: {cloud}')
+  _ValidateStorageProvisioningFlags()
+  if (
+      _STORAGE_PROVISIONED_IOPS.value is not None
+      or _STORAGE_PROVISIONED_THROUGHPUT.value
+  ) and cloud != 'GCP':
+    raise errors.Config.InvalidValue(
+        '--kubernetes_mysql_sysbench_storage_provisioned_iops and '
+        '--kubernetes_mysql_sysbench_storage_provisioned_throughput are '
+        f'supported only on GCP, got cloud={cloud!r}.'
+    )
 
   cluster = bm_spec.container_cluster
   nodepool_name = 'servers' if 'servers' in cluster.nodepools else 'default'
@@ -421,6 +533,7 @@ def Prepare(bm_spec: _BenchmarkSpec) -> None:
     raise errors.Benchmarks.RunError(
         f'Storage type (boot_disk_type) must be configured for cloud: {cloud}'
     )
+  _ValidateStorageProvisioningStorageType(storage_type)
 
   kubernetes_commands.ApplyManifest(
       FLAGS.kubernetes_mysql_sysbench_template_path,
@@ -436,6 +549,8 @@ def Prepare(bm_spec: _BenchmarkSpec) -> None:
       storage_provisioner=storage_provisioner,
       storage_type=storage_type,
       storage_size='500Gi',
+      storage_provisioned_iops=_STORAGE_PROVISIONED_IOPS.value,
+      storage_provisioned_throughput=_STORAGE_PROVISIONED_THROUGHPUT.value,
       mysql_db='sbtest',
       mysql_user='bench_user',
       mysql_password=password,
@@ -582,6 +697,12 @@ def _GetRunMetadata(thread_count: int) -> dict[str, Any]:
   if _SYSBENCH_MYSQL_IGNORE_ERRORS.value:
     metadata['sysbench_mysql_ignore_errors'] = (
         _SYSBENCH_MYSQL_IGNORE_ERRORS.value
+    )
+  if _STORAGE_PROVISIONED_IOPS.value is not None:
+    metadata['storage_provisioned_iops'] = _STORAGE_PROVISIONED_IOPS.value
+  if _STORAGE_PROVISIONED_THROUGHPUT.value:
+    metadata['storage_provisioned_throughput'] = (
+        _STORAGE_PROVISIONED_THROUGHPUT.value
     )
   return metadata
 
