@@ -16,6 +16,8 @@
 
 import base64
 import os
+import re
+import shlex
 import subprocess
 import tempfile
 from typing import Any
@@ -61,6 +63,40 @@ flags.DEFINE_string(
     'kubernetes_mysql_sysbench_template_path',
     'container/kubernetes_mysql_sysbench/kubernetes_mysql_sysbench.yaml.j2',
     'Path to the MySQL Kubernetes manifest template file.',
+)
+
+_SYSBENCH_DB_PS_MODE = flags.DEFINE_enum(
+    'kubernetes_mysql_sysbench_db_ps_mode',
+    None,
+    ['auto', 'disable'],
+    'Optional --db-ps-mode flag passed to sysbench run (e.g., disable).',
+)
+
+_SYSBENCH_SKIP_TRX = flags.DEFINE_boolean(
+    'kubernetes_mysql_sysbench_skip_trx',
+    False,
+    'If True, passes --skip-trx=on to sysbench run.',
+)
+
+_SYSBENCH_RAND_TYPE = flags.DEFINE_enum(
+    'kubernetes_mysql_sysbench_rand_type',
+    None,
+    ['uniform', 'gaussian', 'special', 'pareto'],
+    'Optional --rand-type flag passed to sysbench prepare and run '
+    '(e.g., uniform).',
+)
+
+_SYSBENCH_MYSQL_IGNORE_ERRORS = flags.DEFINE_string(
+    'kubernetes_mysql_sysbench_mysql_ignore_errors',
+    None,
+    'Optional --mysql-ignore-errors flag passed to sysbench run '
+    '(e.g., all or comma-separated error codes).',
+)
+flags.register_validator(
+    _SYSBENCH_MYSQL_IGNORE_ERRORS,
+    lambda value: value is None or bool(re.fullmatch(r'all|\d+(,\d+)*', value)),
+    '--kubernetes_mysql_sysbench_mysql_ignore_errors must be "all" or a '
+    'comma-separated list of integer error codes.',
 )
 
 
@@ -424,6 +460,22 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
       mysql_user='bench_user',
       mysql_password=_GetPassword(),
       use_legacy_ssl=use_legacy_ssl,
+      db_ps_mode=(
+          shlex.quote(_SYSBENCH_DB_PS_MODE.value)
+          if _SYSBENCH_DB_PS_MODE.value
+          else None
+      ),
+      skip_trx=_SYSBENCH_SKIP_TRX.value,
+      rand_type=(
+          shlex.quote(_SYSBENCH_RAND_TYPE.value)
+          if _SYSBENCH_RAND_TYPE.value
+          else None
+      ),
+      mysql_ignore_errors=(
+          shlex.quote(_SYSBENCH_MYSQL_IGNORE_ERRORS.value)
+          if _SYSBENCH_MYSQL_IGNORE_ERRORS.value
+          else None
+      ),
   )
 
   job_name = None
@@ -483,6 +535,18 @@ def Run(bm_spec: _BenchmarkSpec) -> list[sample.Sample]:
           FLAGS.kubernetes_mysql_sysbench_template_path
       ),
   })
+  if _SYSBENCH_DB_PS_MODE.value:
+    metadata['sysbench_ps_mode'] = _SYSBENCH_DB_PS_MODE.value
+  if _SYSBENCH_SKIP_TRX.value:
+    metadata['sysbench_skip_trx'] = True
+  if _SYSBENCH_RAND_TYPE.value:
+    metadata['sysbench_rand_type'] = _SYSBENCH_RAND_TYPE.value
+  else:
+    metadata.pop('sysbench_rand_type', None)
+  if _SYSBENCH_MYSQL_IGNORE_ERRORS.value:
+    metadata['sysbench_mysql_ignore_errors'] = (
+        _SYSBENCH_MYSQL_IGNORE_ERRORS.value
+    )
 
   samples = []
   samples.extend(sysbench.ParseSysbenchTransactions(logs, metadata))

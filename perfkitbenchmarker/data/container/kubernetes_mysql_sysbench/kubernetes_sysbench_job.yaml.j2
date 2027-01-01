@@ -68,6 +68,9 @@ spec:
                 --mysql-password={{ mysql_password }} \
                 --mysql-ssl=on \
                 --threads={{ prepare_threads }} \
+{%- if rand_type %}
+                --rand-type={{ rand_type }} \
+{%- endif %}
                 prepare
               {% else -%}
               echo "MySQL is ready! Starting Sysbench Prepare (1.1+)"
@@ -85,6 +88,9 @@ spec:
                 --mysql-ssl-cert=/etc/mysql/ssl/client-cert.pem \
                 --mysql-ssl-key=/etc/mysql/ssl/client-key.pem \
                 --threads={{ prepare_threads }} \
+{%- if rand_type %}
+                --rand-type={{ rand_type }} \
+{%- endif %}
                 prepare
               {% endif %}
       containers:
@@ -122,6 +128,18 @@ spec:
                 --threads={{ threads }} \
                 --time={{ time }} \
                 --report-interval=1 \
+{%- if db_ps_mode %}
+                --db-ps-mode={{ db_ps_mode }} \
+{%- endif %}
+{%- if skip_trx %}
+                --skip-trx=on \
+{%- endif %}
+{%- if rand_type %}
+                --rand-type={{ rand_type }} \
+{%- endif %}
+{%- if mysql_ignore_errors %}
+                --mysql-ignore-errors={{ mysql_ignore_errors }} \
+{%- endif %}
                 run
               {% else -%}
               ulimit -n 100000 || echo "Could not set ulimit";
@@ -141,6 +159,18 @@ spec:
                 --threads={{ threads }} \
                 --time={{ time }} \
                 --report-interval=1 \
+{%- if db_ps_mode %}
+                --db-ps-mode={{ db_ps_mode }} \
+{%- endif %}
+{%- if skip_trx %}
+                --skip-trx=on \
+{%- endif %}
+{%- if rand_type %}
+                --rand-type={{ rand_type }} \
+{%- endif %}
+{%- if mysql_ignore_errors %}
+                --mysql-ignore-errors={{ mysql_ignore_errors }} \
+{%- endif %}
                 run
               {% endif %}
       volumes:

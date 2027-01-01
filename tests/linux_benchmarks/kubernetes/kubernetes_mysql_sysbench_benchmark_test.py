@@ -18,7 +18,10 @@ import unittest
 from unittest import mock
 from absl import flags
 from perfkitbenchmarker.linux_benchmarks.kubernetes import kubernetes_mysql_sysbench_benchmark
+from perfkitbenchmarker.resources.container_service import kubectl
+from perfkitbenchmarker.resources.container_service import kubernetes_commands
 from tests import pkb_common_test_case
+import yaml
 
 FLAGS = flags.FLAGS
 
@@ -312,6 +315,69 @@ Threads fairness:
     mock_apply_manifest.assert_called_once()
     kwargs = mock_apply_manifest.call_args.kwargs
     self.assertTrue(kwargs['use_legacy_ssl'])
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_OptionalSysbenchParityFlagsRendered(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 8
+    FLAGS.sysbench_table_size = 50000000
+    FLAGS.sysbench_run_threads = [64]
+    FLAGS.sysbench_run_seconds = 300
+    FLAGS.kubernetes_mysql_sysbench_db_ps_mode = 'disable'
+    FLAGS.kubernetes_mysql_sysbench_skip_trx = True
+    FLAGS.kubernetes_mysql_sysbench_rand_type = 'uniform'
+    FLAGS.kubernetes_mysql_sysbench_mysql_ignore_errors = 'all'
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    mock_write_apply_manifest.assert_called_once()
+    rendered_manifest = mock_write_apply_manifest.call_args.args[0]
+    self.assertNotEmpty(list(yaml.safe_load_all(rendered_manifest)))
+    self.assertIn('--db-ps-mode=disable', rendered_manifest)
+    self.assertIn('--skip-trx=on', rendered_manifest)
+    self.assertEqual(rendered_manifest.count('--rand-type=uniform'), 2)
+    self.assertIn('--mysql-ignore-errors=all', rendered_manifest)
+
+    tps_sample = next(s for s in samples if s.metric == 'tps')
+    self.assertEqual(tps_sample.metadata['sysbench_ps_mode'], 'disable')
+    self.assertTrue(tps_sample.metadata['sysbench_skip_trx'])
+    self.assertEqual(tps_sample.metadata['sysbench_rand_type'], 'uniform')
+    self.assertEqual(tps_sample.metadata['sysbench_mysql_ignore_errors'], 'all')
+
+  @mock.patch.object(kubectl, 'RunKubectlCommand')
+  @mock.patch.object(kubernetes_commands, '_WriteAndApplyManifest')
+  @mock.patch.object(kubernetes_commands, 'WaitForResourceForMultiConditions')
+  def testRun_DefaultOmitsOptionalSysbenchParityFlags(
+      self, mock_wait_condition, mock_write_apply_manifest, mock_run_kubectl
+  ):
+    FLAGS.kubernetes_mysql_sysbench_image = 'dummy_image'
+    FLAGS.sysbench_tables = 1
+    FLAGS.sysbench_table_size = 10000
+    FLAGS.sysbench_run_threads = [1]
+    FLAGS.sysbench_run_seconds = 10
+
+    mock_run_kubectl.return_value = (self._MOCK_LOGS, '', 0)
+    mock_write_apply_manifest.return_value = {'job/sysbench'}
+    mock_wait_condition.return_value = 'condition=Complete'
+
+    samples = kubernetes_mysql_sysbench_benchmark.Run(mock.MagicMock())
+
+    rendered_manifest = mock_write_apply_manifest.call_args.args[0]
+    self.assertNotEmpty(list(yaml.safe_load_all(rendered_manifest)))
+    self.assertNotIn('--db-ps-mode', rendered_manifest)
+    self.assertNotIn('--skip-trx', rendered_manifest)
+    self.assertNotIn('--rand-type', rendered_manifest)
+    self.assertNotIn('--mysql-ignore-errors', rendered_manifest)
+    tps_sample = next(s for s in samples if s.metric == 'tps')
+    self.assertNotIn('sysbench_rand_type', tps_sample.metadata)
 
 
 if __name__ == '__main__':
